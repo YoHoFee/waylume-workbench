@@ -84,13 +84,11 @@ class IterationWorkflowTests(unittest.TestCase):
         self.assertEqual(reopened["workflow"]["stage"], "development")
         self.assertEqual(reopened["workflow"]["stage_status"], "active")
 
-        # In lightweight mode: Dev completes dev and then self-audit in audit_response
+        # In lightweight mode: Dev completes dev and skips audit_response directly to acceptance
         dashboardctl.workflow_submit("ZT-T-FLOW001", {"dev_summary": "已加文字取消按钮", "branch": "local/bgm", "self_check": "通过"}, actor_role="dev", actor="dev-agent")
-        dashboardctl.workflow_advance("ZT-T-FLOW001", actor_role="dev", actor="dev-agent") # -> audit_response
-
-        # Dev can submit audit_report directly under lightweight mode
-        dashboardctl.workflow_submit("ZT-T-FLOW001", {"audit_report": "轻量自审通过：仅微调按钮样式", "dev_response": "无问题"}, actor_role="dev", actor="dev-agent")
-        dashboardctl.workflow_advance("ZT-T-FLOW001", actor_role="lead", actor="lead-agent") # -> acceptance
+        adv = dashboardctl.workflow_advance("ZT-T-FLOW001", actor_role="dev", actor="dev-agent") # -> acceptance
+        self.assertEqual(adv["workflow"]["stage"], "acceptance")
+        self.assertEqual(adv["workflow"]["gates"]["audit_response"]["status"], "skipped")
 
         dashboardctl.workflow_submit("ZT-T-FLOW001", {"pm_acceptance": "二次验收通过"}, actor_role="pm", actor="pm-agent")
         dashboardctl.workflow_advance("ZT-T-FLOW001", actor_role="pm", actor="pm-agent") # -> delivery

@@ -18,6 +18,7 @@ from typing import Any
 TEMPLATE_VERSION = 1
 STAGE_IDS = ("intake", "requirement", "development", "audit_response", "acceptance", "delivery")
 STAGE_STATUSES = {"active", "blocked", "done", "rework"}
+AUDIT_MODES = ("strict", "lightweight")
 ROLES = ("lead", "pm", "dev", "auditor")
 TERMINAL_STATUSES = {"completed", "cancelled", "archived"}
 MAX_ACTOR_CHARS = 100
@@ -446,17 +447,18 @@ def heartbeat(record: dict[str, Any], *, actor_role: str, actor: str, session_id
 
 
 def release(record: dict[str, Any], *, actor_role: str, actor: str, session_id: str | None = None,
-            now: Any = None) -> None:
+            now: Any = None) -> bool:
     workflow_state = _require_workflow(record)
     at = _now(now)
     lock = workflow_state.get("lock")
     if not isinstance(lock, dict):
-        raise WorkflowError("workflow_not_locked", "当前阶段没有锁，无需释放")
+        return False
     if actor_role != "lead" and not _lock_matches(lock, actor, actor_role, session_id):
         raise WorkflowError("stage_locked",
                             f"当前阶段锁属于 {lock.get('actor')}（{lock.get('role')}），不能释放",
                             detail={"lock": _lock_detail(lock)})
     _clear_lock(record, workflow_state, at=at, action="release", actor=actor, role=actor_role, note="manual release")
+    return True
 
 
 # ---------------------------------------------------------------------------
@@ -622,8 +624,44 @@ def _make_gate(stage: dict[str, Any], *, stage_status: str, actor: str, role: st
 # transitions
 
 
+def default_audit_mode(record_type: str | None) -> str:
+    """Default pipeline strictness: bugs default to lightweight, work/tasks to strict."""
+    return "lightweight" if str(record_type or "").strip().lower() == "bug" else "strict"
+
+
+def _clean_audit_mode(mode: Any, record_type: str | None = None) -> str:
+    if mode is None or (isinstance(mode, str) and not mode.strip()):
+        return default_audit_mode(record_type)
+    if not isinstance(mode, str) or mode.strip() not in AUDIT_MODES:
+        raise WorkflowError("invalid_audit_mode", f"audit_mode 必须是 {' / '.join(AUDIT_MODES)}")
+    return mode.strip()
+
+
+def _validate_mandatory_audit_closure(gate: dict[str, Any]) -> None:
+    """Block advancing from audit_response when mandatory [强制] audit items are rejected or unaddressed."""
+    outputs = gate.get("outputs") if isinstance(gate.get("outputs"), dict) else {}
+    audit_report = str(outputs.get("audit_report") or "")
+    dev_response = str(outputs.get("dev_response") or "")
+    if "[强制]" not in audit_report and "【强制】" not in audit_report:
+        return
+    reject_markers = ("不采纳", "暂不采纳", "拒绝", "未修改", "跳过")
+    for line in dev_response.splitlines():
+        if ("[强制]" in line or "【强制】" in line) and any(tok in line for tok in reject_markers):
+            raise WorkflowError(
+                "mandatory_audit_unmet",
+                "审计报告包含[强制]项，开发不能拒绝或不采纳，必须全部修改并在回应中确认已采纳/已修复。",
+            )
+    accept_markers = ("已采纳", "采纳", "已修改", "已修复", "已解决", "全部采纳")
+    if not any(tok in dev_response for tok in accept_markers):
+        raise WorkflowError(
+            "mandatory_audit_unmet",
+            "审计报告包含[强制]项，开发回应中必须明确确认已采纳并完成修改后才能推进。",
+        )
+
+
 def start(record: dict[str, Any], *, template_id: str | None = None, actor_role: str, actor: str,
-          note: Any = "", evidence: Any = None, stage: str | None = None, now: Any = None) -> dict[str, Any]:
+          note: Any = "", evidence: Any = None, stage: str | None = None,
+          audit_mode: str | None = None, now: Any = None) -> dict[str, Any]:
     existing = record.get("workflow")
     if isinstance(existing, dict) and existing:
         raise WorkflowError("workflow_already_started",
@@ -637,6 +675,7 @@ def start(record: dict[str, Any], *, template_id: str | None = None, actor_role:
     if current_status in {"cancelled", "archived"}:
         raise WorkflowError("workflow_terminal", f"事项状态为 {current_status}，不能启动流水线")
     template = resolve_template(template_id, record_type)
+    resolved_mode = _clean_audit_mode(audit_mode, record_type)
     if stage is None:
         stage_id, stage_status = map_status(current_status)
         target, _ = stage_definition(template, stage_id)
@@ -653,6 +692,7 @@ def start(record: dict[str, Any], *, template_id: str | None = None, actor_role:
     workflow: dict[str, Any] = {
         "template_id": template["id"],
         "template_version": template["version"],
+        "audit_mode": resolved_mode,
         "stage": target["id"],
         "stage_status": stage_status,
         "substage": _substage_for(target, gate) if stage_status == "active" else None,
@@ -677,6 +717,37 @@ def start(record: dict[str, Any], *, template_id: str | None = None, actor_role:
     if current_status not in {"completed", "blocked"}:
         desired = status_for_stage(target["id"], record_type, current_status)
         _apply_status(record, desired, at, f"启动流水线进入「{target['label']}」")
+    record["updated_at"] = at
+    return workflow
+
+
+def set_audit_mode(record: dict[str, Any], *, mode: str, actor_role: str, actor: str,
+                   note: Any = "", now: Any = None) -> dict[str, Any]:
+    """Switch workflow audit_mode (strict / lightweight). Only the user may authorize mode changes."""
+    workflow = _require_workflow(record)
+    _ensure_not_terminal(record)
+    if str(actor_role or "").strip() != "user":
+        raise WorkflowError("invalid_role", "仅用户本人可调整流水线严格/轻量模式；Agent 仅可在开发前提出建议。")
+    resolved_mode = _clean_audit_mode(mode, record.get("type"))
+    at = _now(now)
+    actor = _clean_actor(actor)
+    note = _clean_note(note)
+    previous_mode = workflow.get("audit_mode") or default_audit_mode(record.get("type"))
+    workflow["audit_mode"] = resolved_mode
+    workflow["updated_at"] = at
+    _append_history(
+        workflow,
+        at=at,
+        action="set_mode",
+        stage=workflow.get("stage"),
+        actor=actor,
+        role="user",
+        note=note or f"用户将流程模式从 {previous_mode} 调整为 {resolved_mode}",
+        evidence=[],
+        from_mode=previous_mode,
+        to_mode=resolved_mode,
+    )
+    _sync_summary(record)
     record["updated_at"] = at
     return workflow
 
@@ -748,7 +819,8 @@ def advance(record: dict[str, Any], *, actor_role: str, actor: str, note: Any = 
     evidence = _clean_evidence(evidence)
     if workflow.get("stage_status") == "done":
         raise WorkflowError("invalid_transition", f"「{stage['label']}」阶段已结束，不能再次推进")
-    next_id = stage.get("next")
+    skip_audit = (stage["id"] == "development" and workflow.get("audit_mode") == "lightweight")
+    next_id = "acceptance" if skip_audit else stage.get("next")
     if not next_id:
         raise WorkflowError("invalid_transition", f"「{stage['label']}」是最后一个阶段，只能执行 workflow close")
     if to is not None:
@@ -766,6 +838,8 @@ def advance(record: dict[str, Any], *, actor_role: str, actor: str, note: Any = 
         raise WorkflowError("missing_outputs",
                             f"缺少必需输出：{'、'.join(labels)}（{', '.join(missing)}）；请先执行 workflow submit",
                             detail={"missing": missing, "stage": stage["id"]})
+    if stage["id"] == "audit_response":
+        _validate_mandatory_audit_closure(gate)
     target, _ = stage_definition(template, next_id)
     if workflow.get("lock"):
         _clear_lock(record, workflow, at=at, action="advance_release", actor=actor, role=role, note="阶段完成")
@@ -773,6 +847,17 @@ def advance(record: dict[str, Any], *, actor_role: str, actor: str, note: Any = 
     gate["completed_at"] = at
     gate["actor"] = actor
     gate["role"] = role
+    if skip_audit:
+        gates = workflow.setdefault("gates", {})
+        gates["audit_response"] = {
+            "status": "skipped",
+            "actor": actor,
+            "role": role,
+            "at": at,
+            "note": "轻量模式跳过独立审计，直接进入 PM 验收",
+            "evidence": [],
+            "outputs": {},
+        }
     new_gate = _reset_gate(workflow, target["id"], actor=actor, role=role, at=at, note="", evidence=[])
     workflow["stage"] = target["id"]
     workflow["stage_status"] = "active"
@@ -1059,6 +1144,9 @@ def validate_workflow(workflow: Any, record_type: str | None = None) -> None:
     stage_definition(template, workflow["stage"])
     if workflow["stage_status"] not in STAGE_STATUSES:
         raise ValueError("workflow.stage_status must be active, blocked or done")
+    audit_mode = workflow.get("audit_mode")
+    if audit_mode is not None and audit_mode not in AUDIT_MODES:
+        raise ValueError("workflow.audit_mode must be strict or lightweight")
     if not isinstance(workflow["template_version"], int) or isinstance(workflow["template_version"], bool):
         raise ValueError("workflow.template_version must be an integer")
     if not isinstance(workflow["rework_count"], int) or isinstance(workflow["rework_count"], bool) or workflow["rework_count"] < 0:

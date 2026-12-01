@@ -1860,7 +1860,7 @@
       : { matches: false };
     const PULSE_MS = 2100;
     const clamp01 = value => Math.min(1, Math.max(0, value));
-    let width = 1, height = 1, dpr = 1;
+    let width = 1, height = 1, canvasHeight = 1, dpr = 1;
     let road = null;
     let frame = 0;
     let running = false;
@@ -1871,6 +1871,8 @@
     let scrollPhase = 0;
 
     function measureRoad() {
+      const inlineP = parseFloat(topbar.style.getPropertyValue("--topbar-p"));
+      if (Number.isFinite(inlineP)) return { compressed: clamp01(inlineP) };
       const styles = window.getComputedStyle ? getComputedStyle(topbar) : null;
       const rawP = styles ? parseFloat(styles.getPropertyValue("--topbar-p")) : NaN;
       if (Number.isFinite(rawP)) return { compressed: clamp01(rawP) };
@@ -1885,15 +1887,20 @@
       const nextWidth = Math.max(1, Math.round(rect.width));
       const nextHeight = Math.max(1, Math.round(rect.height));
       const nextDpr = Math.min(window.devicePixelRatio || 1, 2);
-      const changed = nextWidth !== width || nextHeight !== height || nextDpr !== dpr;
+      const sizeChanged = nextWidth !== width || nextDpr !== dpr;
+      const needGrow = sizeChanged || nextHeight > canvasHeight;
       width = nextWidth; height = nextHeight; dpr = nextDpr;
-      if (changed) {
+      if (needGrow) {
+        canvasHeight = sizeChanged ? nextHeight : Math.max(canvasHeight, nextHeight);
         canvas.width = Math.round(width * dpr);
-        canvas.height = Math.round(height * dpr);
+        canvas.height = Math.round(canvasHeight * dpr);
+        canvas.style.height = `${canvasHeight}px`;
         ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
       }
       road = measureRoad();
-      draw(reduceMotion.matches ? 0 : performance.now(), reduceMotion.matches ? 0 : surgeLevel(performance.now()));
+      if (needGrow || !running) {
+        draw(reduceMotion.matches ? 0 : performance.now(), reduceMotion.matches ? 0 : surgeLevel(performance.now()));
+      }
     }
     // One slow hump: 0 → peak → 0 with zero velocity at both ends.
     function surgeLevel(now) {
@@ -1903,7 +1910,7 @@
       return (0.5 - 0.5 * Math.cos(progress * Math.PI * 2)) * surgeStrength;
     }
     function draw(now, surge) {
-      ctx.clearRect(0, 0, width, height);
+      ctx.clearRect(0, 0, width, canvasHeight);
       if (!road) road = measureRoad();
       const w = width, h = height;
       if (w < 80 || h < 24) return;
@@ -1983,11 +1990,7 @@
     function tick(now) {
       if (document.hidden) { stop(); return; }
       if (reduceMotion.matches) { stop(); draw(0, 0); return; }
-      const surge = surgeLevel(now);
-      if (now - lastPaint >= (surge > 0.01 ? 22 : 50)) {
-        lastPaint = now;
-        draw(now, surge);
-      }
+      draw(now, surgeLevel(now));
       frame = requestAnimationFrame(tick);
     }
     function start() {
@@ -2106,11 +2109,14 @@
       if (changed) waves.pulse(1);
       if (reduceMotion.matches) { paintTopbar(value); return; }
       if (topbarFrame || Math.abs(topbarTarget - topbarP) < 0.003) return;
-      const step = () => {
+      let prevTime = performance.now();
+      const step = now => {
         if (reduceMotion.matches) { paintTopbar(topbarTarget); topbarFrame = 0; return; }
         const diff = topbarTarget - topbarP;
         if (Math.abs(diff) < 0.004) { paintTopbar(topbarTarget); topbarFrame = 0; return; }
-        paintTopbar(topbarP + diff * 0.24);
+        const dt = Math.min(34, Math.max(4, now - prevTime));
+        prevTime = now;
+        paintTopbar(topbarP + diff * (1 - Math.exp(-dt * 0.016)));
         topbarFrame = requestAnimationFrame(step);
       };
       topbarFrame = requestAnimationFrame(step);
@@ -2205,6 +2211,10 @@
     }
 
     function scheduleScrollFrame() {
+      if (pageGeo.max > 1) {
+        const progress = clamp(Math.max(0, window.scrollY) / pageGeo.max, 0, 1);
+        setVar(pageRail, "--rail-progress", progress.toFixed(4));
+      }
       if (scrollFrame) return;
       scrollFrame = requestAnimationFrame(() => { scrollFrame = 0; updatePageChrome(); });
     }
@@ -2627,7 +2637,7 @@
 
         const completion = model.partitionTerminalRecords(partition.backlog.completed);
         populateMasonryList(list, [...partition.backlog.unfinished, ...completion.todayRecords].map(makeCard));
-        $(group.empty).hidden = blocks.length > 0 || state.workReleasedGroups.length > 0 || partition.backlog.unfinished.length > 0 || completion.todayRecords.length > 0;
+        $(group.empty).hidden = blocks.length > 0 || partition.backlog.unfinished.length > 0 || completion.todayRecords.length > 0;
         renderCompletedGroups(group, completion);
       } else {
         if (iterContainer) iterContainer.hidden = true;
@@ -3187,6 +3197,16 @@
   const workflowAuditOutputKeys = ["audit_report", "dev_response"];
   const workflowAuditSubstepIds = { audit_report: "audit", dev_response: "response" };
   const workflowAuditRoleFallbacks = { audit_report: "Auditor", dev_response: "Dev" };
+  function splitDualReport(rawText) {
+    const text = String(rawText || "").trim();
+    if (!text) return { brief: "", formal: "" };
+    const briefMatch = text.match(/(?:<!--\s*简略版\s*-->|#{1,3}\s*简略版[^\n]*)\n([\s\S]*?)(?=(?:<!--\s*正式版\s*-->|#{1,3}\s*正式版)|$)/);
+    if (!briefMatch) return { brief: "", formal: text };
+    const brief = briefMatch[1].trim();
+    const formalMatch = text.match(/(?:<!--\s*正式版\s*-->|#{1,3}\s*正式版[^\n]*)\n([\s\S]*)$/);
+    const formal = formalMatch ? formalMatch[1].trim() : text;
+    return { brief, formal: formal || text };
+  }
   function makeWorkflowAuditRows(record, step) {
     const gateByKey = new Map((step.checklist || []).map(gate => [gate.key, gate]));
     const box = document.createElement("div");
@@ -3240,6 +3260,13 @@
         open.title = `暂无${name}全文`;
       }
       row.append(open);
+      const parsed = splitDualReport(text);
+      if (parsed.brief) {
+        const briefBox = document.createElement("div");
+        briefBox.className = "workflow-audit-brief";
+        briefBox.textContent = parsed.brief;
+        row.append(briefBox);
+      }
       list.append(row);
     });
     return box;
@@ -3272,6 +3299,20 @@
       const meta = document.createElement("span"); meta.className = "workflow-head-meta";
       meta.textContent = `第 ${view.stageIndex || 1} / ${view.stageCount} 步 · ${view.statusLabel}`;
       header.append(meta);
+      const isLight = view.auditMode === "lightweight";
+      const modePill = document.createElement("span");
+      modePill.className = `workflow-mode-pill ${isLight ? "is-lightweight" : "is-strict"}`;
+      modePill.textContent = isLight ? "轻量模式" : "严格模式";
+      header.append(modePill);
+      if (effectiveStatus(record) !== "completed" && !isCancelled(record)) {
+        const modeBtn = document.createElement("button");
+        modeBtn.type = "button";
+        modeBtn.className = "workflow-mode-toggle";
+        modeBtn.textContent = isLight ? "升为严格" : "降为轻量";
+        modeBtn.title = "仅用户本人可调整流程严格/轻量模式";
+        modeBtn.addEventListener("click", () => switchWorkflowMode(record, isLight ? "strict" : "lightweight", modeBtn));
+        header.append(modeBtn);
+      }
       if (view.reworkCount > 0) { const badge = document.createElement("span"); badge.className = "workflow-rework-badge"; badge.textContent = `退回 ×${view.reworkCount}`; header.append(badge); }
     }
     nodes.push(header);
@@ -3479,6 +3520,30 @@
     const section = $(`[data-workflow-section="${CSS.escape(id)}"]`, $("#detail"));
     if (record && section) renderWorkflowInto(section, record);
     if (record) loadItemWorkflow(record);
+  }
+  async function switchWorkflowMode(record, nextMode, button) {
+    const id = record.id;
+    if (!id || state.workflowBusy.has(id)) return;
+    state.workflowBusy.add(id);
+    if (button) button.disabled = true;
+    try {
+      const response = await fetch(`/api/items/${encodeURIComponent(id)}/workflow/mode`, {
+        method: "POST", headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ mode: nextMode, actor: "user", expected_revision: record.revision })
+      });
+      const payload = await response.json().catch(() => ({}));
+      if (!response.ok) throw new Error(payload.message || `切换失败（${payload.error || response.status}）`);
+      if (payload.record && typeof payload.record === "object") Object.assign(record, payload.record);
+      if (payload.workflow && typeof payload.workflow === "object") state.workflows.set(id, { workflow: payload.workflow, template: payload.template || null });
+      showToast(nextMode === "lightweight" ? "已切换为轻量模式（跳过独立审计）" : "已切换为严格模式（含独立审计）");
+      await refresh();
+      const current = findRecord(id) || record;
+      const section = $(`[data-workflow-section="${CSS.escape(id)}"]`, $("#detail"));
+      if (section && state.selectedId === id) renderWorkflowInto(section, current);
+    } catch (error) {
+      showToast(error.message || "模式切换失败", "error");
+      if (button && button.isConnected) button.disabled = false;
+    } finally { state.workflowBusy.delete(id); }
   }
   async function startWorkflow(button) {
     const id = button.dataset.workflowStart, record = findRecord(id);
@@ -3855,7 +3920,11 @@
     catch (error) { showToast(error.message || "转交状态未更新", "error"); }
     finally { state.busy.delete(id); setRecordBusy(id, false); }
   }
+  let refreshInFlight = null;
+  let refreshFailures = 0;
   async function refresh() {
+    if (refreshInFlight) return refreshInFlight;
+    refreshInFlight = (async () => {
     const freshness = $("#freshness");
     try {
       const sinceToken = state.data
@@ -3865,6 +3934,7 @@
       const response = await fetch(url, { cache: "no-store" });
       if (!response.ok) throw new Error(`HTTP ${response.status}`);
       const data = await response.json();
+      refreshFailures = 0;
       if (data.build && BUILD_ID && data.build !== BUILD_ID) {
         const key = `waylume-build:${data.build}`;
         try {
@@ -3904,9 +3974,16 @@
       setText("#revision", `r${data.revision ?? 0}`);
       if (changed) rerenderPreservingCardFocus();
     } catch (error) {
-      freshness.classList.add("stale"); freshness.lastElementChild.textContent = "连接本地数据服务失败";
-      const banner = $("#state-banner"); banner.hidden = false; banner.textContent = "无法读取本地结构化数据；请确认本地服务正在运行。";
+      refreshFailures += 1;
+      if (!state.data || refreshFailures >= 2) {
+        freshness.classList.add("stale"); freshness.lastElementChild.textContent = "连接本地数据服务失败";
+        const banner = $("#state-banner"); banner.hidden = false; banner.textContent = "无法读取本地结构化数据；请确认本地服务正在运行。";
+      }
+    } finally {
+      refreshInFlight = null;
     }
+    })();
+    return refreshInFlight;
   }
 
   function iterationDemandCount(iterationId) {

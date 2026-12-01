@@ -736,6 +736,81 @@ class WorkflowCliTests(WorkflowStoreTestCase):
             self.run_cli("advance", "T-1", "--actor-role", "dev", "--actor", "gemini")
         self.assertIn("invalid_role", str(denied.exception))
 
+    def test_default_audit_modes_and_user_only_mode_switch(self):
+        task_rec = {"id": "T-MODE", "type": "task", "status": "pending", "title": "需求"}
+        bug_rec = {"id": "B-MODE", "type": "bug", "status": "pending", "title": "缺陷"}
+        wf_task = workflow.start(task_rec, actor_role="lead", actor="lead")
+        wf_bug = workflow.start(bug_rec, actor_role="lead", actor="lead")
+        self.assertEqual(wf_task["audit_mode"], "strict")
+        self.assertEqual(wf_bug["audit_mode"], "lightweight")
+        with self.assertRaises(workflow.WorkflowError) as denied:
+            workflow.set_audit_mode(task_rec, mode="lightweight", actor_role="dev", actor="gemini")
+        self.assertEqual(denied.exception.code, "invalid_role")
+        workflow.set_audit_mode(task_rec, mode="lightweight", actor_role="user", actor="user", note="简单改动降为轻量")
+        self.assertEqual(task_rec["workflow"]["audit_mode"], "lightweight")
+
+    def test_mandatory_audit_blocks_rejection_but_allows_adopted_or_advisory_rejection(self):
+        rec = {"id": "T-MAND", "type": "task", "status": "in_progress", "title": "严格审计门槛"}
+        workflow.start(rec, stage="audit_response", actor_role="lead", actor="lead", audit_mode="strict")
+        audit_report = (
+            "## 简略版\n"
+            "1. [强制] 缺少越界校验\n"
+            "2. [参考] 变量命名可更清晰\n\n"
+            "## 正式版\n"
+            "详细技术说明"
+        )
+        workflow.submit(rec, {"audit_report": audit_report}, actor_role="auditor", actor="auditor-1")
+        # Rejecting a [强制] item must block advance
+        workflow.submit(
+            rec,
+            {"dev_response": "## 简略版\n1. [强制] 暂不采纳，影响不大\n2. [参考] 不采纳\n\n## 正式版\n详情"},
+            actor_role="dev",
+            actor="dev-1",
+        )
+        with self.assertRaises(workflow.WorkflowError) as blocked:
+            workflow.advance(rec, actor_role="lead", actor="lead")
+        self.assertEqual(blocked.exception.code, "mandatory_audit_unmet")
+        # Adopting [强制] while declining [参考] must succeed
+        workflow.submit(
+            rec,
+            {"dev_response": "## 简略版\n1. [强制] 已采纳并修复越界校验\n2. [参考] 不采纳，保持兼容\n\n## 正式版\n详情"},
+            actor_role="dev",
+            actor="dev-1",
+        )
+        wf = workflow.advance(rec, actor_role="lead", actor="lead")
+        self.assertEqual(wf["stage"], "acceptance")
+
+    def test_accept_auto_starts_workflow_and_sync_bugs_preserves_workflow(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            bug_path = Path(tmp) / "bug_snap.json"
+            snap_ts = "2026-11-26T14:00:00+08:00"
+            bug_path.write_text(json.dumps({
+                "last_successful_snapshot_at": snap_ts,
+                "stale": False,
+                "last_attempt": {
+                    "result": "succeeded",
+                    "stale": False,
+                    "captured_at": snap_ts,
+                    "filter": "我负责的",
+                    "verification": "matched self owner, complete=true, all pages returned",
+                    "reported_total": 1,
+                    "unique_ids": 1,
+                    "pages_read": 1,
+                },
+                "bugs": [{"id": "BUG-900", "title": "闪退问题", "status": "处理中", "triage": "需我方修复"}],
+            }, ensure_ascii=False), encoding="utf-8")
+            # Initial bug sync creates record without workflow
+            dashboardctl.cmd_sync_bugs(type("Args", (), {"state": str(bug_path)})())
+            accepted = dashboardctl.agent_accept("BUG-900", role="dev", actor="dev-one", session_id="dev-session-99887766")
+            self.assertEqual(accepted["record"]["workflow"]["stage"], "development")
+            self.assertEqual(accepted["record"]["workflow"]["audit_mode"], "lightweight")
+            # Subsequent bug sync MUST preserve workflow state
+            dashboardctl.cmd_sync_bugs(type("Args", (), {"state": str(bug_path)})())
+            after_sync = dashboardctl._find_record(dashboardctl.load_store(), "BUG-900")
+            self.assertIsNotNone(after_sync.get("workflow"))
+            self.assertEqual(after_sync["workflow"]["stage"], "development")
+            self.assertEqual(after_sync["workflow_stage"], "development")
+
 
 if __name__ == "__main__":
     unittest.main()

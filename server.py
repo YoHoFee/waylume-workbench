@@ -736,6 +736,29 @@ class Handler(BaseHTTPRequestHandler):
                 self._send_json({"error": str(exc)}, status=404)
             return
 
+        launch_bundle_route = re.fullmatch(r"/api/items/([A-Za-z0-9_.:-]{1,120})/launch-bundle", route)
+        if launch_bundle_route:
+            query = parse_qs(urlsplit(self.path).query)
+            role_arg = (query.get("role") or [None])[0]
+            fmt_arg = (query.get("format") or ["json"])[0]
+            try:
+                bundle = dashboardctl.launch_bundle(launch_bundle_route.group(1), role=role_arg)
+            except ValueError as exc:
+                code = dashboardctl.error_code(exc)
+                self._send_json({"error": str(exc)}, status=404 if code == "record_not_found" else 400)
+                return
+            if fmt_arg == "prompt":
+                body = bundle["prompt_markdown"].encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "text/markdown; charset=utf-8")
+                self.send_header("Cache-Control", "no-store")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+                return
+            self._send_json(bundle)
+            return
+
         context = re.fullmatch(r"/api/items/([A-Za-z0-9_.:-]{1,120})/context", route)
         if context:
             def read_consistent_snapshot():
@@ -834,7 +857,7 @@ class Handler(BaseHTTPRequestHandler):
                 try: self._send_json(dashboardctl.update_preferences(payload))
                 except ValueError as exc: raise ApiError(400, str(exc))
                 return
-            max_bytes = MAX_SOURCE_REQUEST_BYTES if route == "/api/sources/file" else MAX_RECORD_IMAGE_REQUEST_BYTES if re.fullmatch(r"/api/items/[A-Za-z0-9_.:-]{1,120}/attachments", route) else MAX_AGENT_REPORT_REQUEST_BYTES if route in {"/api/agents/report", "/api/agents/update"} or re.fullmatch(r"/api/sources/[A-Za-z0-9_-]{1,100}/read-state", route) or re.fullmatch(r"/api/items/[A-Za-z0-9_.:-]{1,120}/workflow/(?:start|submit|advance|rework|block|unblock|close|claim|heartbeat|release)", route) else 8192
+            max_bytes = MAX_SOURCE_REQUEST_BYTES if route == "/api/sources/file" else MAX_RECORD_IMAGE_REQUEST_BYTES if re.fullmatch(r"/api/items/[A-Za-z0-9_.:-]{1,120}/attachments", route) else MAX_AGENT_REPORT_REQUEST_BYTES if route in {"/api/agents/report", "/api/agents/update"} or re.fullmatch(r"/api/sources/[A-Za-z0-9_-]{1,100}/read-state", route) or re.fullmatch(r"/api/items/[A-Za-z0-9_.:-]{1,120}/workflow/(?:start|submit|advance|rework|block|unblock|close|claim|heartbeat|release|mode)", route) else 8192
             payload = self._read_json(max_bytes)
             attachment = re.fullmatch(r"/api/items/([A-Za-z0-9_.:-]{1,120})/attachments", route)
             if attachment:
@@ -910,6 +933,28 @@ class Handler(BaseHTTPRequestHandler):
                 if it_id is not None and not isinstance(it_id, str):
                     raise ApiError(400, "invalid_iteration_id")
                 self._send_json(dashboardctl.assign_record_iteration(item_iteration.group(1), it_id)); return
+            workflow_mode_action = re.fullmatch(r"/api/items/([A-Za-z0-9_.:-]{1,120})/workflow/mode", route)
+            if workflow_mode_action:
+                record_id = workflow_mode_action.group(1)
+                self._only_keys(payload, {"expected_revision", "mode", "actor", "note"})
+                expected = payload.get("expected_revision")
+                mode = payload.get("mode")
+                actor = payload.get("actor", "user")
+                note = payload.get("note", "")
+                if (not isinstance(expected, int) or isinstance(expected, bool)
+                        or not isinstance(mode, str) or not isinstance(actor, str) or not isinstance(note, str)):
+                    raise ApiError(400, "invalid_workflow_payload")
+                try:
+                    result = dashboardctl.workflow_set_mode(
+                        record_id, mode=mode, actor_role="user", actor=actor, note=note, expected_revision=expected
+                    )
+                except workflow.WorkflowError as exc:
+                    raise ApiError(409 if exc.code in {"stage_locked", "workflow_terminal"} else 400, exc.code, str(exc)) from exc
+                except ValueError as exc:
+                    msg = str(exc)
+                    raise ApiError(404 if msg == "not_found" else 409 if msg == "revision_conflict" else 400, msg) from exc
+                self._send_json(result)
+                return
             workflow_action = re.fullmatch(r"/api/items/([A-Za-z0-9_.:-]{1,120})/workflow/(start|submit|advance|rework|block|unblock|close|claim|heartbeat|release)", route)
             if workflow_action:
                 record_id, action = workflow_action.group(1), workflow_action.group(2)

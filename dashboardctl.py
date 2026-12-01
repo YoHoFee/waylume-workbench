@@ -214,7 +214,7 @@ def effective_work_status(record: dict[str, Any], now=None) -> tuple[str, str]:
 
 
 def load_store() -> dict[str, Any]:
-    return with_lock(lambda: backend.load(ROOT, STORE))
+    return with_lock(lambda: backend.load(ROOT, STORE), exclusive=False)
 
 
 def atomic_write(data: dict[str, Any]) -> None:
@@ -491,6 +491,20 @@ def set_status_line(record_id: str, text: str, actor: str = "user") -> dict[str,
     return with_lock(update)
 
 
+def _unhandled_followups(record: dict[str, Any]) -> list[dict[str, Any]]:
+    items = record.get("followups")
+    if not isinstance(items, list):
+        return []
+    return [item for item in items if isinstance(item, dict) and item.get("status") in {"pending", "processing", "claimed"}]
+
+
+def _assert_no_unhandled_followups(record: dict[str, Any]) -> None:
+    unhandled = _unhandled_followups(record)
+    if unhandled:
+        ids = ", ".join(str(item.get("id")) for item in unhandled if item.get("id"))
+        raise ValueError(f"pending_followups_unhandled: 仍有 {len(unhandled)} 条用户追问未闭环 ({ids})")
+
+
 def add_progress(record_id: str, message: str, actor: str = "agent", evidence: list[str] | None = None,
                  *, result: bool = False, outcome: str | None = None,
                  status_line: str | None = None) -> dict[str, Any]:
@@ -511,6 +525,8 @@ def add_progress(record_id: str, message: str, actor: str = "agent", evidence: l
     def update() -> dict[str, Any]:
         db = load_store()
         record = _find_record(db, record_id)
+        if result and outcome == "success":
+            _assert_no_unhandled_followups(record)
         at = timestamp()
         entry = {"id": str(uuid.uuid4()), "at": at, "actor": clean_actor, "message": clean_message,
                  "evidence": list(evidence), "kind": "result" if result else "progress"}
@@ -542,8 +558,26 @@ def task_context(record_id: str) -> dict[str, Any]:
             "evidence": list(record.get("evidence", [])), "related_ids": list(record.get("related_ids", []))}
 
 
+_HOST_SESSION_ENV_KEYS = (
+    "CODEX_THREAD_ID",
+    "AGY_CONVERSATION_ID",
+    "GEMINI_CONVERSATION_ID",
+    "DSH_SESSION_ID",
+    "CLAUDE_SESSION_ID",
+    "WAYLUME_AGENT_SESSION",
+)
+
+
+def _detect_host_session_env() -> tuple[str | None, str]:
+    for key in _HOST_SESSION_ENV_KEYS:
+        val = (os.environ.get(key) or "").strip()
+        if val:
+            return val, key
+    return None, "explicit"
+
+
 def _real_session(session_id: str | None, *, explicit_caller: bool = False) -> str:
-    actual = os.environ.get("CODEX_THREAD_ID")
+    actual, _ = _detect_host_session_env()
     candidate = session_id if explicit_caller else actual or session_id
     if (not candidate or not re.fullmatch(r"[A-Za-z0-9_-]{8,100}", candidate)
             or (not explicit_caller and actual and session_id is not None and session_id != actual)):
@@ -571,6 +605,45 @@ def _agent_response(record: dict[str, Any], db: dict[str, Any]) -> dict[str, Any
     return {"revision": int(record.get("revision", 0)), "store_revision": int(db.get("revision", 0)), "record": record}
 
 
+def _claim_record_lease(record: dict[str, Any], session: str, *, display_name: str | None = None, at: str | None = None) -> str:
+    """Acquire or renew the task-level lease on a record without duplicating owner rotation logic."""
+    owner = record.get("current_agent_session_id")
+    if owner and owner != session:
+        if has_fresh_agent_owner(record):
+            raise ValueError("agent_owner_conflict")
+        record["last_agent_session_id"] = owner
+        record["last_agent_name"] = record.get("current_agent_name")
+        record["current_agent_session_id"] = None
+        record["current_agent_name"] = None
+        record["agent_state"] = "paused"
+    now_at = at or timestamp()
+    if record.get("agent_work_status") == "on_hold":
+        record["agent_work_status"] = "in_progress"
+    record.update({
+        "current_agent_session_id": session,
+        "current_agent_name": display_name or record.get("current_agent_name"),
+        "last_agent_activity_at": now_at,
+        "agent_state": "active",
+    })
+    return now_at
+
+
+def _release_record_lease(record: dict[str, Any], session: str, *, at: str | None = None) -> bool:
+    """Idempotently release the task-level lease. Returns False if already idle; blocks stealing another owner's lease."""
+    owner = record.get("current_agent_session_id")
+    if owner is None:
+        return False
+    if owner != session:
+        raise ValueError("agent_owner_conflict")
+    record["last_agent_session_id"] = session
+    record["last_agent_name"] = record.get("current_agent_name")
+    record["current_agent_session_id"] = None
+    record["current_agent_name"] = None
+    record["agent_state"] = "idle"
+    record["updated_at"] = at or timestamp()
+    return True
+
+
 def agent_claim(record_id: str, expected_revision: int, session_id: str | None = None, agent_name: str | None = None, *, explicit_caller: bool = False) -> dict[str, Any]:
     session = _real_session(session_id, explicit_caller=explicit_caller)
     display_name = _agent_display_name(agent_name)
@@ -578,19 +651,7 @@ def agent_claim(record_id: str, expected_revision: int, session_id: str | None =
         db = load_store(); record = _find_record(db, record_id)
         if _effective_record_status(record) in BATCH_TERMINAL_STATUSES: raise ValueError("record_completed")
         if expected_revision != int(record.get("revision", 0)): raise ValueError("revision_conflict")
-        owner = record.get("current_agent_session_id")
-        if owner and owner != session:
-            if has_fresh_agent_owner(record): raise ValueError("agent_owner_conflict")
-            record["last_agent_session_id"] = owner
-            record["last_agent_name"] = record.get("current_agent_name")
-            record["current_agent_session_id"] = None
-            record["current_agent_name"] = None
-            record["agent_state"] = "paused"
-        at = timestamp()
-        if record.get("agent_work_status") == "on_hold": record["agent_work_status"] = "in_progress"
-        record.update({"current_agent_session_id": session,
-                       "current_agent_name": display_name or record.get("current_agent_name"),
-                       "last_agent_activity_at": at, "agent_state": "active"})
+        at = _claim_record_lease(record, session, display_name=display_name)
         db["revision"] = int(db.get("revision", 0)) + 1; record["updated_at"] = at
         atomic_write(db); event("agent_claim", record, db["revision"])
         return _agent_response(record, db)
@@ -760,15 +821,18 @@ def _brief_from_context(context: str) -> str:
     raise ValueError("message_required_no_reliable_progress")
 
 
-def agent_release(record_id: str, expected_revision: int, session_id: str | None = None, *, explicit_caller: bool = False) -> dict[str, Any]:
+def agent_release(record_id: str, expected_revision: int | None = None, session_id: str | None = None, *, explicit_caller: bool = False) -> dict[str, Any]:
     session = _real_session(session_id, explicit_caller=explicit_caller)
     def update():
-        db = load_store(); record = _find_record(db, record_id); _check_agent_update(record, db, session, expected_revision)
-        record["last_agent_session_id"] = session; record["last_agent_name"] = record.get("current_agent_name")
-        record["current_agent_session_id"] = None; record["current_agent_name"] = None; record["agent_state"] = "idle"
-        db["revision"] = int(db.get("revision", 0)) + 1; record["updated_at"] = timestamp()
+        db = load_store(); record = _find_record(db, record_id)
+        if expected_revision is not None and expected_revision != int(record.get("revision", 0)):
+            raise ValueError("revision_conflict")
+        released = _release_record_lease(record, session)
+        if not released:
+            return {**_agent_response(record, db), "already_released": True}
+        db["revision"] = int(db.get("revision", 0)) + 1
         atomic_write(db); event("agent_release", record, db["revision"])
-        return _agent_response(record, db)
+        return {**_agent_response(record, db), "already_released": False}
     return with_lock(update)
 
 
@@ -1198,7 +1262,7 @@ def _read_record_image_locked(record_id: str, filename: str) -> tuple[bytes, str
     return body, mime
 
 
-def with_lock(fn):
+def with_lock(fn, *, exclusive: bool = True):
     ROOT.mkdir(parents=True, exist_ok=True)
     depth = getattr(_LOCK_LOCAL, "depth", 0)
     if depth:
@@ -1206,7 +1270,7 @@ def with_lock(fn):
         try: return fn()
         finally: _LOCK_LOCAL.depth -= 1
     with LOCK.open("a", encoding="utf-8") as lock:
-        fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
+        fcntl.flock(lock.fileno(), fcntl.LOCK_EX if exclusive else fcntl.LOCK_SH)
         _LOCK_LOCAL.depth = 1
         try: return fn()
         finally:
@@ -2106,6 +2170,56 @@ def migrate_iteration_archive(*, default_tag: str = "v13.4.2", default_title: st
     return with_lock(update)
 
 
+def _resolve_source_paths(item: dict[str, Any]) -> dict[str, Any]:
+    enriched = dict(item)
+    managed_id = enriched.get("managed_file_id")
+    if isinstance(managed_id, str) and managed_id:
+        candidate = UPLOADS / managed_id
+        if candidate.is_file():
+            enriched["local_path"] = str(candidate)
+    snap_path = enriched.get("snapshot_path")
+    if isinstance(snap_path, str) and snap_path.strip():
+        cand = Path(snap_path.strip())
+        if not cand.is_absolute():
+            cand = ROOT / cand
+        if cand.is_file():
+            enriched["snapshot_local_path"] = str(cand)
+    attachments = []
+    for att in enriched.get("attachments", []):
+        if not isinstance(att, dict):
+            continue
+        att_copy = dict(att)
+        att_managed = att_copy.get("managed_file_id")
+        if isinstance(att_managed, str) and att_managed:
+            att_candidate = UPLOADS / att_managed
+            if att_candidate.is_file():
+                att_copy["local_path"] = str(att_candidate)
+        attachments.append(att_copy)
+    enriched["attachments"] = attachments
+    return enriched
+
+
+def _append_material_lines(target_lines: list[str], items: list[dict[str, Any]]) -> None:
+    for item in items:
+        slot_name = SOURCE_SLOT_LABELS.get(item.get("slot"), item.get("slot") or "资料")
+        ref = item.get("url") or item.get("filename") or item.get("id")
+        local_hint = f" | 本地路径: `{item['local_path']}`" if item.get("local_path") else ""
+        target_lines.append(f"- **[{slot_name}]** {item.get('name')} ({ref}) [版本: {item.get('version_label', 'v1')}]{local_hint}")
+        if item.get("purpose"):
+            target_lines.append(f"  - 用途与读取范围: {item.get('purpose')}")
+        if item.get("snapshot_local_path"):
+            target_lines.append(f"  - 本地快照路径: `{item['snapshot_local_path']}`")
+        if item.get("snapshot_md"):
+            preview = str(item.get("snapshot_md")).strip()
+            target_lines.append(f"  - 内容摘要: {preview[:1200]}")
+        if item.get("note"):
+            prefix = "访问提示（仅限查阅此资料使用）" if item.get("note_masked") else "备注"
+            target_lines.append(f"  - {prefix}: {item.get('note')}")
+        for att in item.get("attachments", []):
+            att_loc = att.get("local_path") or att.get("download_url") or ""
+            target_lines.append(f"  - 补充材料: {att.get('summary') or att.get('filename')} (`{att_loc}`)" if att_loc else f"  - 补充材料: {att.get('summary') or att.get('filename')}")
+
+
 def assemble_archive_context(iteration_id: str | None = None, task_id: str | None = None) -> dict[str, Any]:
     db = load_store()
     all_sources = enrich_source_records(_source_store_list(db))
@@ -2136,9 +2250,8 @@ def assemble_archive_context(iteration_id: str | None = None, task_id: str | Non
         target_iteration = _find_iteration(db, db["current_iteration_id"])
 
     target_iter_id = target_iteration.get("id") if target_iteration else None
-
-    global_materials = [s for s in all_sources if s.get("scope") == "global" and s.get("active")]
-    iteration_materials = [s for s in all_sources if s.get("scope") == "iteration" and s.get("iteration_id") == target_iter_id and s.get("active")] if target_iter_id else []
+    global_materials = [_resolve_source_paths(s) for s in all_sources if s.get("scope") == "global" and s.get("active")]
+    iteration_materials = [_resolve_source_paths(s) for s in all_sources if s.get("scope") == "iteration" and s.get("iteration_id") == target_iter_id and s.get("active")] if target_iter_id else []
 
     target_version_type = iteration_version_type(target_iteration) if target_iteration else None
     type_label = {"iteration": "迭代版本", "analytics": "埋点版本"}.get(target_version_type, "全局公共")
@@ -2154,13 +2267,14 @@ def assemble_archive_context(iteration_id: str | None = None, task_id: str | Non
             f"- **版本描述**：{target_iteration.get('description') or '无'}",
             ""
         ])
+    elif task_record is not None:
+        lines.extend([
+            "> [!WARNING] 该任务尚未绑定任何版本（`iteration_id=null`），当前仅注入全局公共材料；若属特定迭代，请先使用 `iteration assign-record` 绑定版本。",
+            "",
+        ])
     lines.extend(["## 全局公共材料（跨版本共享）", ""])
     if global_materials:
-        for item in global_materials:
-            slot_name = SOURCE_SLOT_LABELS.get(item.get("slot"), item.get("slot") or "资料")
-            lines.append(f"- **[{slot_name}]** {item.get('name')} ({item.get('url') or item.get('filename')}) [版本: {item.get('version_label', 'v1')}]")
-            for att in item.get("attachments", []):
-                lines.append(f"  - 补充材料: {att.get('summary') or att.get('filename')} ({att.get('download_url')})")
+        _append_material_lines(lines, global_materials)
     else:
         lines.append("- （暂无全局公共材料）")
     lines.append("")
@@ -2173,14 +2287,14 @@ def assemble_archive_context(iteration_id: str | None = None, task_id: str | Non
         fixed_order = {slot: index for index, slot in enumerate(ordered_slots)}
         fixed_order["supplementary"] = len(ordered_slots)
         sorted_iter = sorted(iteration_materials, key=lambda s: fixed_order.get(s.get("slot"), 10))
-        for item in sorted_iter:
-            slot_name = SOURCE_SLOT_LABELS.get(item.get("slot"), item.get("slot") or "资料")
-            lines.append(f"- **[{slot_name}]** {item.get('name')} ({item.get('url') or item.get('filename')}) [版本: {item.get('version_label', 'v1')}]")
-            for att in item.get("attachments", []):
-                lines.append(f"  - 补充材料: {att.get('summary') or att.get('filename')} ({att.get('download_url')})")
+        _append_material_lines(lines, sorted_iter)
     else:
         lines.append("- （本版本暂无专属材料）")
-    lines.append("")
+    lines.extend([
+        "",
+        f"> 资料隔离边界：以上材料已按目标版本 `{target_iter_id or 'GLOBAL'}` 严格过滤，严禁把未列入的其他版本文档当作本任务依据。",
+        "",
+    ])
 
     if task_record:
         lines.extend([
@@ -2410,6 +2524,146 @@ def bind_agent(record_id: str, role: Any, actor: Any, *, session_id: Any = None,
     return with_lock(update)
 
 
+def _safe_archive_for_record(record: dict[str, Any], db: dict[str, Any]) -> dict[str, Any]:
+    """Assemble archive materials for a record without failing when iteration_id is absent or deleted."""
+    record_id = str(record.get("id") or "")
+    iter_id = record.get("iteration_id")
+    warning = None
+    if not iter_id:
+        warning = "未绑定版本（iteration_id 为空），当前仅注入全局公共材料；若属特定迭代请先归属版本。"
+    elif not _find_iteration(db, str(iter_id)):
+        warning = f"记录指向的 iteration_id `{iter_id}` 不存在或已移除，当前仅回退到全局公共材料。"
+    try:
+        if warning is None:
+            res = assemble_archive_context(task_id=record_id)
+        else:
+            all_sources = enrich_source_records(_source_store_list(db))
+            global_mats = [_resolve_source_paths(s) for s in all_sources if s.get("scope") == "global" and s.get("active")]
+            summary_lines = [
+                "# 研发工作上下文基线（仅全局公共材料）",
+                "",
+                f"> [!WARNING] {warning}",
+                "",
+                "## 全局公共材料（跨版本共享）",
+                "",
+            ]
+            if global_mats:
+                _append_material_lines(summary_lines, global_mats)
+            else:
+                summary_lines.append("- （暂无全局公共材料）")
+            res = {
+                "iteration": None,
+                "global_materials": global_mats,
+                "iteration_materials": [],
+                "task": record,
+                "summary_markdown": "\n".join(summary_lines),
+            }
+    except ValueError as exc:
+        warning = warning or str(exc)
+        res = {"iteration": None, "global_materials": [], "iteration_materials": [], "task": record, "summary_markdown": f"> [!WARNING] 资料馆读取异常：{exc}"}
+    res["warning"] = warning
+    return res
+
+
+def _resolve_scope_matches(record: dict[str, Any]) -> dict[str, Any]:
+    catalog_path = ROOT / "scope-catalog.json"
+    if not catalog_path.is_file():
+        return {"catalog_revision": None, "matches": []}
+    try:
+        catalog = json.loads(catalog_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return {"catalog_revision": None, "matches": []}
+    related = set(str(x) for x in (record.get("related_ids") or []) if x)
+    haystack = f"{record.get('title') or ''} {record.get('status_detail') or ''}".lower()
+    matches = []
+    for scope in catalog.get("scopes", []) if isinstance(catalog.get("scopes"), list) else []:
+        if not isinstance(scope, dict):
+            continue
+        scope_id = str(scope.get("id") or "")
+        scope_related = set(str(x) for x in (scope.get("related_ids") or []) if x)
+        keywords = [str(k).strip().lower() for k in (scope.get("keywords") or []) if isinstance(k, str) and k.strip()]
+        keyword_hit = bool(keywords and any(kw in haystack for kw in keywords))
+        if scope_id in related or str(record.get("id") or "") in scope_related or (related & scope_related) or keyword_hit:
+            matches.append({
+                "id": scope_id,
+                "name": scope.get("name"),
+                "status": scope.get("status"),
+                "version": scope.get("version"),
+                "in_scope": list(scope.get("in_scope") or []),
+                "out_of_scope": list(scope.get("out_of_scope") or []),
+                "matched_by": "keyword" if keyword_hit and not (scope_id in related or str(record.get("id") or "") in scope_related or (related & scope_related)) else "id",
+            })
+    return {"catalog_revision": catalog.get("revision"), "matches": matches}
+
+
+def _extract_record_attachments(record: dict[str, Any]) -> dict[str, Any]:
+    task_atts = []
+    kind = str(record.get("type") or "")
+    rec_id = str(record.get("id") or "")
+    for att in record.get("attachments") or []:
+        if not isinstance(att, dict):
+            continue
+        rel = att.get("local_relative_path")
+        managed = att.get("managed_file_id")
+        fname = att.get("filename")
+        local_path = None
+        if isinstance(rel, str) and rel and (ROOT / rel).is_file():
+            local_path = str(ROOT / rel)
+        elif isinstance(managed, str) and managed and (UPLOADS / managed).is_file():
+            local_path = str(UPLOADS / managed)
+        elif kind in VALID_TYPES and rec_id and isinstance(fname, str) and fname:
+            cand = ROOT / "records" / kind / rec_id / "attachments" / fname
+            if cand.is_file():
+                local_path = str(cand)
+        task_atts.append({
+            "id": att.get("id"),
+            "filename": fname,
+            "summary": att.get("summary"),
+            "mime_type": att.get("mime_type"),
+            "added_at": att.get("added_at") or att.get("uploaded_at"),
+            "local_path": local_path,
+            "download_url": att.get("download_url"),
+        })
+    source_atts = []
+    for att in record.get("source_attachments") or []:
+        if not isinstance(att, dict):
+            continue
+        rel = att.get("local_relative_path")
+        local_path = str(ROOT / rel) if isinstance(rel, str) and rel and (ROOT / rel).is_file() else None
+        source_atts.append({
+            "id": att.get("id"),
+            "display_name": att.get("display_name") or att.get("filename"),
+            "download_state": att.get("download_state"),
+            "local_path": local_path,
+            "download_url": att.get("download_url"),
+        })
+    return {"task_attachments": task_atts, "source_attachments": source_atts}
+
+
+def _enrich_dispatch_card_with_context(card: dict[str, Any], record: dict[str, Any], db: dict[str, Any]) -> dict[str, Any]:
+    archive = _safe_archive_for_record(record, db)
+    unhandled = _unhandled_followups(record)
+    att_info = _extract_record_attachments(record)
+    card["revision"] = int(record.get("revision", 0))
+    card["iteration_id"] = record.get("iteration_id")
+    card["iteration"] = archive.get("iteration")
+    card["pending_followup_count"] = len(unhandled)
+    card["attachment_count"] = len(att_info["task_attachments"]) + len(att_info["source_attachments"])
+    card["archive"] = {
+        "warning": archive.get("warning"),
+        "global_count": len(archive.get("global_materials") or []),
+        "iteration_count": len(archive.get("iteration_materials") or []),
+        "materials": [
+            {"id": m.get("id"), "scope": m.get("scope"), "slot": m.get("slot"),
+             "name": m.get("name"), "url": m.get("url"), "local_path": m.get("local_path"),
+             "purpose": m.get("purpose"), "note": m.get("note")}
+            for m in ((archive.get("iteration_materials") or []) + (archive.get("global_materials") or []))
+        ],
+    }
+    card["launch_bundle_command"] = f"python3 dashboardctl.py launch-bundle {record.get('id')} --format prompt"
+    return card
+
+
 def dispatch_card(record_id: str) -> dict[str, Any]:
     """Build the pre-dispatch card the Lead must read before delegating any role."""
     db = load_store()
@@ -2446,7 +2700,7 @@ def dispatch_card(record_id: str) -> dict[str, Any]:
             if role not in bindings:
                 notices.append(f"未绑定 {role} 固定会话；派发前需 bind-agent 或明确报告。")
         card["notices"] = notices
-        return card
+        return _enrich_dispatch_card_with_context(card, record, db)
     template = workflow.get_template(current.get("template_id"))
     stage, _ = workflow.stage_definition(template, current.get("stage"))
     gate = (current.get("gates") or {}).get(stage.get("id"), {})
@@ -2519,7 +2773,452 @@ def dispatch_card(record_id: str) -> dict[str, Any]:
     if stage.get("id") == "audit_response" and pending_substep and pending_substep.get("id") == "audit":
         notices.append("先派独立审计 Agent，不得先让开发走 dev_response。")
     card["notices"] = notices
-    return card
+    return _enrich_dispatch_card_with_context(card, record, db)
+
+
+def launch_bundle(record_id: str, role: str | None = None) -> dict[str, Any]:
+    """Assemble the complete self-contained launch bundle for any Agent resuming or executing a record."""
+    if role is not None and role not in {"lead", "dev", "auditor", "pm"}:
+        raise ValueError("invalid_agent_role")
+    db = load_store()
+    record = _find_record(db, record_id)
+    rev = int(record.get("revision", 0))
+    store_rev = int(db.get("revision", 0))
+    archive = _safe_archive_for_record(record, db)
+    scope = _resolve_scope_matches(record)
+    attachments = _extract_record_attachments(record)
+    unhandled_followups = _unhandled_followups(record)
+    card = dispatch_card(record_id)
+    target_role = role or (card.get("next") or {}).get("role") or "dev"
+
+    try:
+        from handoff_view import handoff_view as _hv
+        hv = _hv(record)
+    except Exception:
+        hv = {"handoff": record.get("handoff") or {}}
+
+    try:
+        context_md = backend.read_context(ROOT, record.get("type", "task"), record_id, 64 * 1024)
+        context_source = "stored"
+    except ValueError:
+        context_md = backend.render_context(record)
+        context_source = "rendered"
+
+    progress_tail = list(record.get("progress") or [])[-5:]
+    history_tail = list(record.get("history") or [])[-8:]
+    current_wf = record.get("workflow") if isinstance(record.get("workflow"), dict) else None
+    stage_outputs = {}
+    if current_wf and current_wf.get("stage"):
+        stage_outputs = dict(((current_wf.get("gates") or {}).get(current_wf["stage"]) or {}).get("outputs") or {})
+
+    # Check parallel Git context fields for code work
+    combined_text = "\n".join([
+        context_md or "",
+        " ".join(str(x) for x in (record.get("notes") or [])),
+        json.dumps(record.get("handoff") or {}, ensure_ascii=False),
+    ])
+    missing_git_fields = [
+        f for f in ("branch", "worktree", "owner", "build_owner")
+        if f"{f}:" not in combined_text and f"{f}：" not in combined_text and f'"{f}"' not in combined_text
+    ]
+
+    ctl_path = str(Path(__file__).resolve())
+    followup_cmds = [
+        f"python3 {ctl_path} claim-followups --ids {item.get('id')} --claimed-by <actor>"
+        f"\npython3 {ctl_path} finish-followup {item.get('id')} --outcome success --result \"处理说明\""
+        for item in unhandled_followups if item.get("id")
+    ]
+    protocol_commands = {
+        "accept": f"python3 {ctl_path} accept {record_id} --role {target_role} --actor \"<你的名称>\" --session-id <你的8位以上会话ID> --format prompt",
+        "progress": f"python3 {ctl_path} progress {record_id} --summary \"<≤200字单行现状>\" --message \"<阶段进展与依据>\" --actor \"<actor>\"",
+        "stage_done": (
+            f"python3 {ctl_path} stage-done {record_id} --role {target_role} --actor \"<你的名称>\" --session-id <你的8位以上会话ID> "
+            f"--summary \"<≤200字单行现状>\" --message \"<本棒产出与结论>\" --output <key>=\"<value>\" --advance"
+        ),
+        "claim": f"python3 {ctl_path} agent-claim {record_id} --expected-revision {rev} --session-id <你的8位以上会话ID> --agent-name \"<角色或名称>\"",
+        "handoff_update": f"python3 {ctl_path} handoff-update {record_id} --expected-revision <当前revision> --input - <<'EOF'\n{{\"goal\":\"...\",\"verified\":\"...\",\"unverified\":\"...\",\"next_step\":\"...\",\"acceptance\":\"...\"}}\nEOF",
+        "task_result": f"python3 {ctl_path} task-result {record_id} --summary \"<≤200字单行现状>\" --message \"<完整结果>\" --outcome success --actor \"<actor>\" --evidence \"<证据路径或说明>\"",
+        "release": f"python3 {ctl_path} agent-release {record_id} --session-id <你的8位以上会话ID>",
+        "workflow_claim": f"python3 {ctl_path} workflow claim {record_id} --actor-role {target_role} --actor \"<actor>\"",
+        "workflow_submit": f"python3 {ctl_path} workflow submit {record_id} --actor-role {target_role} --actor \"<actor>\" --output <key>=\"<value>\"",
+        "followup_commands": followup_cmds,
+    }
+
+    lines = [
+        f"# 知途工作台 · 任务发射包 [{record_id}]（目标角色：{target_role}）",
+        "",
+        "## 0. 强制纪律（接单必读）",
+        f"- 本包由工作台直接装配。**严禁仅凭聊天历史开工，严禁越过版本范围读取未列出的资料。**",
+        f"- 当前事项 Revision: `{rev}`（Store Revision: `{store_rev}`）；当前状态: `{record.get('status')}`；责任人: `{record.get('owner') or '未指定'}`",
+        f"- 标题: **{record.get('title')}**（类型: `{record.get('type')}`）",
+    ]
+    if record.get("status_line"):
+        lines.append(f"- 当前一句话现状: `{record['status_line']}`")
+    lines.append("")
+
+    if unhandled_followups:
+        lines.extend([
+            f"## 1. [优先红线] 待处理用户追问（共 {len(unhandled_followups)} 条，未闭环前禁止结单）",
+            "",
+        ])
+        for fu in unhandled_followups:
+            lines.append(f"- **[{fu.get('id')}]** ({fu.get('status')}, {fu.get('created_at') or ''}): {fu.get('prompt')}")
+        lines.append("")
+
+    lines.extend([
+        "## 2. 所属版本与资料馆强注入材料",
+        "",
+        archive.get("summary_markdown") or "（无资料馆摘要）",
+        "",
+    ])
+
+    lines.extend([
+        "## 3. 任务上下文与交接状态（Handoff）",
+        f"- **初始诉求**: {record.get('initial_brief') or record.get('status_detail') or '无'}",
+        f"- **最新简报**: {record.get('latest_brief') or '无'}",
+        f"- **当前持锁 Agent**: {record.get('current_agent_name') or '无'} (Session: `{record.get('current_agent_session_id') or 'none'}`, State: `{record.get('agent_state') or 'idle'}`)",
+    ])
+    handoff_obj = hv.get("handoff") or {}
+    if handoff_obj:
+        for k in ("goal", "verified", "unverified", "next_step", "acceptance", "blocker", "resume_condition"):
+            if handoff_obj.get(k):
+                lines.append(f"- **Handoff.{k}**: {handoff_obj[k]}")
+    if record.get("notes"):
+        lines.append("- **Notes**:")
+        for n in record["notes"][-8:]:
+            lines.append(f"  - {n}")
+    if record.get("evidence"):
+        lines.append("- **Evidence**:")
+        for ev in record["evidence"][-10:]:
+            lines.append(f"  - {ev}")
+    if progress_tail:
+        lines.append("- **最近执行进展**:")
+        for p in progress_tail:
+            lines.append(f"  - [{p.get('at')}] ({p.get('actor')}, {p.get('kind')}): {p.get('message')}")
+    lines.append("")
+
+    lines.extend(["## 4. 任务附件与 BUG 细节", ""])
+    if attachments["task_attachments"]:
+        lines.append("### 任务级附带数据")
+        for att in attachments["task_attachments"]:
+            loc = att.get("local_path") or att.get("download_url") or "路径缺失"
+            lines.append(f"- **{att.get('filename')}** — {att.get('summary') or '无摘要'} | 路径: `{loc}`")
+    if attachments["source_attachments"]:
+        lines.append("### BUG 平台附件")
+        for att in attachments["source_attachments"]:
+            loc = att.get("local_path") or att.get("download_url") or "未归档"
+            lines.append(f"- **{att.get('display_name')}** [{att.get('download_state')}] | 路径: `{loc}`")
+    if record.get("bug_detail"):
+        bug_detail = dict(record["bug_detail"]) if isinstance(record["bug_detail"], dict) else record["bug_detail"]
+        if isinstance(bug_detail, dict):
+            for field in ("expected", "actual"):
+                val = bug_detail.get(field)
+                if isinstance(val, str):
+                    bug_detail[field] = re.sub(r"^[\]】\s:：]+", "", val) or None
+        lines.append(f"### BUG 原生明细\n```json\n{json.dumps(bug_detail, ensure_ascii=False, indent=2)[:4000]}\n```")
+    if not attachments["task_attachments"] and not attachments["source_attachments"] and not record.get("bug_detail"):
+        lines.append("- （无额外任务附件）")
+    lines.append("")
+
+    lines.extend(["## 5. 职责边界与并行 Git 检查", ""])
+    if scope["matches"]:
+        for sc in scope["matches"]:
+            lines.append(f"- **Scope [{sc['id']}] {sc['name']}** (`{sc['status']}`, v{sc.get('version')})")
+            if sc["in_scope"]:
+                lines.append(f"  - 允许修改（in_scope）: {'；'.join(sc['in_scope'])}")
+            if sc["out_of_scope"]:
+                lines.append(f"  - 禁止越界（out_of_scope）: {'；'.join(sc['out_of_scope'])}")
+    else:
+        lines.append("- 未命中 `scope-catalog.json` 预设职责条目；若涉及多模块改动请先核对任务描述确认范围。")
+    if record.get("type") in {"work", "bug"} and missing_git_fields:
+        lines.append(f"- **[Git 隔离提醒]** 若本任务需改代码，请确认或由 Lead 分配：{', '.join(missing_git_fields)}（禁止直接在主 checkout 修改业务代码）。")
+    lines.append("")
+
+    audit_mode = ((record.get("workflow") or {}).get("audit_mode") if isinstance(record.get("workflow"), dict) else None) or workflow.default_audit_mode(record.get("type"))
+    lines.extend([
+        "## 6. 流水线阶段与下一步裁决",
+        f"- **已启动流水线**: {card['workflow_started']} · **流程模式**: `{audit_mode}`（`strict`=严格模式含独立审计；`lightweight`=轻量模式跳过第4步直达PM验收；Agent 不得擅自更改模式，仅在开发前发现难度与流程重量明显不匹配时向用户建议调整）",
+        f"- **当前阶段**: `{card.get('stage') or '未启动'}` ({card.get('stage_label') or ''}) · 状态: `{card.get('stage_status') or '-'}` · 子步骤: `{card.get('substage') or '-'}`",
+        f"- **Next Action**: `{json.dumps(card.get('next'), ensure_ascii=False)}`",
+        f"- **缺失输出**: `{card.get('missing_outputs')}`",
+        "- **审计与回应强绑定格式**（严格模式第 4 阶段）：`audit_report` 与 `dev_response` 均需在同一份内容里包含 `## 简略版`（给用户看：问题清单、标明 `[强制]`/`[参考]`、严重度、后果；开发回应按编号逐一回复）和 `## 正式版`（给开发/溯源看的技术细节）。`[强制]` 项必须采纳并修改，`[参考]` 项可结合实际选择采纳或说明原因不采纳。",
+    ])
+    if stage_outputs:
+        lines.append("- **本阶段已提交输出**:")
+        for ok, ov in stage_outputs.items():
+            preview = str(ov).replace("\n", " ")[:180]
+            lines.append(f"  - `{ok}`: {preview}")
+    if card.get("notices"):
+        for notice in card["notices"]:
+            lines.append(f"- 注意：{notice}")
+    lines.append("")
+
+    lines.extend([
+        "## 7. 标准回写指令模板（已预填当前 ID 与 Revision）",
+        "### 推荐快捷闭环（一条接单 `accept` + 中途 `progress` + 一条交棒 `stage-done`）",
+        "```bash",
+        "# A. 一步接单（认领租约 + 锁定当前阶段 + 认领待处理追问 + 输出发射包）：",
+        protocol_commands["accept"],
+        "",
+        "# B. 过程中按需实时刷新一句进展：",
+        protocol_commands["progress"],
+        "",
+        "# C. 本阶段交棒（自动提交阶段产出 + 更新 handoff + 记录一句话现状 + 推进下一阶段 + 幂等释放锁）：",
+        protocol_commands["stage_done"],
+        "```",
+        "",
+        "<details><summary>底层原子指令备查（可选逐步调用）</summary>",
+        "",
+        "```bash",
+        protocol_commands["claim"],
+        *(followup_cmds or []),
+        protocol_commands["workflow_claim"],
+        protocol_commands["workflow_submit"],
+        protocol_commands["handoff_update"],
+        protocol_commands["task_result"],
+        protocol_commands["release"],
+        "```",
+        "</details>",
+    ])
+
+    return {
+        "record_summary": {
+            "id": record_id,
+            "type": record.get("type"),
+            "title": record.get("title"),
+            "status": record.get("status"),
+            "status_line": record.get("status_line", ""),
+            "revision": rev,
+            "store_revision": store_rev,
+            "iteration_id": record.get("iteration_id"),
+            "owner": record.get("owner"),
+            "agent_state": record.get("agent_state"),
+            "current_agent_session_id": record.get("current_agent_session_id"),
+            "current_agent_name": record.get("current_agent_name"),
+        },
+        "target_role": target_role,
+        "pending_followups": unhandled_followups,
+        "archive": archive,
+        "context": {
+            "initial_brief": record.get("initial_brief") or record.get("status_detail") or "",
+            "latest_brief": record.get("latest_brief") or "",
+            "handoff": handoff_obj,
+            "handoff_view": hv,
+            "context_source": context_source,
+            "context_markdown": context_md,
+            "progress_tail": progress_tail,
+            "history_tail": history_tail,
+            "notes": list(record.get("notes") or []),
+            "evidence": list(record.get("evidence") or []),
+            "bug_detail": record.get("bug_detail"),
+        },
+        "attachments": attachments,
+        "scope": scope,
+        "dispatch_card": card,
+        "stage_outputs": stage_outputs,
+        "missing_git_fields": missing_git_fields,
+        "protocol_commands": protocol_commands,
+        "prompt_markdown": "\n".join(lines),
+    }
+
+
+def _infer_stage_role(record: dict[str, Any], explicit_role: str | None = None) -> str:
+    if explicit_role is not None:
+        if explicit_role not in workflow.ROLES:
+            raise ValueError("invalid_agent_role")
+        return explicit_role
+    current = record.get("workflow") if isinstance(record.get("workflow"), dict) else None
+    if not current:
+        return "dev"
+    template = workflow.get_template(current.get("template_id"))
+    stage, _ = workflow.stage_definition(template, current.get("stage"))
+    gate = (current.get("gates") or {}).get(stage.get("id"), {})
+    outputs = gate.get("outputs") if isinstance(gate, dict) and isinstance(gate.get("outputs"), dict) else {}
+    for item in stage.get("substeps") or []:
+        req = list(item.get("outputs") or ([item.get("output")] if item.get("output") else []))
+        if any(key not in outputs for key in req):
+            return str(item.get("role") or "dev")
+    roles = stage.get("submit_roles") or ["lead"]
+    return str(roles[0])
+
+
+def agent_accept(record_id: str, *, role: str | None = None, actor: str | None = None,
+                 session_id: str | None = None, expected_revision: int | None = None,
+                 claim_followups_flag: bool = True, explicit_caller: bool = False) -> dict[str, Any]:
+    """Atomically read/claim a record, acquire stage lock (if active), claim pending followups, and return launch_bundle."""
+    session = _real_session(session_id, explicit_caller=explicit_caller)
+    display_name = _agent_display_name(actor)
+
+    def update() -> tuple[dict[str, Any], str, list[str], int, int]:
+        db = load_store()
+        record = _find_record(db, record_id)
+        if _effective_record_status(record) in BATCH_TERMINAL_STATUSES:
+            raise ValueError("record_completed")
+        if expected_revision is not None and expected_revision != int(record.get("revision", 0)):
+            raise ValueError("revision_conflict")
+        at = _claim_record_lease(record, session, display_name=display_name)
+        target_role = _infer_stage_role(record, role)
+        actor_label = display_name or target_role
+        wf = record.get("workflow") if isinstance(record.get("workflow"), dict) else None
+        if wf is None and _effective_record_status(record) not in {"completed", "cancelled", "archived"}:
+            start_stage = None
+            start_role = "lead"
+            if record.get("status") != "blocked":
+                if target_role == "dev":
+                    start_stage, start_role = "development", "dev"
+                elif target_role == "pm":
+                    start_stage, start_role = "requirement", "pm"
+            wf = workflow.start(
+                record,
+                actor_role=start_role,
+                actor=actor_label,
+                stage=start_stage,
+                audit_mode=workflow.default_audit_mode(record.get("type")),
+                note="接单自动启动流水线",
+                now=at,
+            )
+        if wf and wf.get("stage") != "delivery" and wf.get("stage_status") not in {"done", "blocked"}:
+            workflow.claim(record, actor_role=target_role, actor=actor_label, session_id=session)
+        claimed_fu: list[str] = []
+        if claim_followups_flag:
+            for item in record.get("followups", []):
+                if isinstance(item, dict) and item.get("status") == "pending":
+                    item.update({"status": "claimed", "claimed_at": at, "claimed_by": actor_label})
+                    claimed_fu.append(str(item.get("id")))
+        db["revision"] = int(db.get("revision", 0)) + 1
+        record["updated_at"] = at
+        atomic_write(db)
+        event("agent_accept", record, db["revision"])
+        return record, target_role, claimed_fu, int(record.get("revision", 0)), int(db.get("revision", 0))
+
+    record, target_role, claimed_fu, rev, store_rev = with_lock(update)
+    bundle = launch_bundle(record_id, role=target_role)
+    return {
+        "revision": rev,
+        "store_revision": store_rev,
+        "session_id": session,
+        "role": target_role,
+        "claimed_followup_ids": claimed_fu,
+        "record": record,
+        "launch_bundle": bundle,
+    }
+
+
+def agent_stage_done(record_id: str, *, summary: str, message: str, role: str | None = None,
+                     actor: str | None = None, session_id: str | None = None,
+                     outputs: dict[str, Any] | None = None, handoff_patch: dict[str, Any] | None = None,
+                     followup_results: dict[str, str] | None = None,
+                     default_followup_result: str | None = None,
+                     evidence: list[str] | None = None, advance: bool = False,
+                     outcome: str | None = None, expected_revision: int | None = None,
+                     explicit_caller: bool = False) -> dict[str, Any]:
+    """Atomically close a worker turn/stage: finish followups, submit outputs, update handoff, record summary, optionally advance, and idempotently release locks."""
+    session = _real_session(session_id, explicit_caller=explicit_caller)
+    clean_summary = _normalize_status_line(summary)
+    if not clean_summary:
+        raise ValueError("status_line_required")
+    clean_message = message.strip() if isinstance(message, str) else ""
+    if not clean_message or len(clean_message) > 4000:
+        raise ValueError("invalid_progress")
+    clean_actor = _agent_display_name(actor) or session
+    if evidence is None:
+        evidence = []
+    if not isinstance(evidence, list) or len(evidence) > 20 or any(not isinstance(x, str) or len(x) > 1000 for x in evidence):
+        raise ValueError("invalid_progress_evidence")
+    if outcome is not None and outcome not in {"success", "failure", "partial", "cancelled"}:
+        raise ValueError("invalid_result_outcome")
+    if handoff_patch is not None:
+        allowed_handoff = {"goal", "verified", "unverified", "next_step", "acceptance", "blocker", "resume_condition"}
+        if not isinstance(handoff_patch, dict) or set(handoff_patch) - allowed_handoff:
+            raise ValueError("invalid_handoff_patch")
+        if any(not isinstance(v, str) or len(v) > 4000 for v in handoff_patch.values()):
+            raise ValueError("invalid_handoff_patch")
+
+    def update() -> dict[str, Any]:
+        db = load_store()
+        record = _find_record(db, record_id)
+        if expected_revision is not None and expected_revision != int(record.get("revision", 0)):
+            raise ValueError("revision_conflict")
+        owner = record.get("current_agent_session_id")
+        if owner and owner != session and has_fresh_agent_owner(record):
+            raise ValueError("agent_owner_conflict")
+
+        at = timestamp()
+        handled_fu: list[str] = []
+        for item in record.get("followups", []):
+            if not isinstance(item, dict) or item.get("status") not in {"pending", "claimed", "processing"}:
+                continue
+            fid = str(item.get("id") or "")
+            res_text = None
+            if followup_results and fid in followup_results:
+                res_text = str(followup_results[fid]).strip()
+            elif isinstance(default_followup_result, str) and default_followup_result.strip():
+                res_text = default_followup_result.strip()
+            if res_text:
+                item.update({"status": "handled", "handled_at": at, "handled_by": clean_actor,
+                             "outcome": "failure" if outcome == "failure" else "success", "result": res_text[:2000]})
+                handled_fu.append(fid)
+
+        target_role = _infer_stage_role(record, role)
+        wf = record.get("workflow") if isinstance(record.get("workflow"), dict) else None
+        is_final_advance = bool(advance and wf and wf.get("stage") == "acceptance")
+        if outcome == "success" or is_final_advance:
+            _assert_no_unhandled_followups(record)
+
+        if outputs:
+            workflow.submit(record, outputs, actor_role=target_role, actor=clean_actor, note=clean_message, evidence=evidence)
+
+        if handoff_patch:
+            merged_handoff = dict(record.get("handoff") or {})
+            merged_handoff.update(handoff_patch)
+            merged_handoff["updated_at"] = at
+            record["handoff"] = merged_handoff
+
+        is_result = outcome is not None
+        entry = {"id": str(uuid.uuid4()), "at": at, "actor": clean_actor, "message": clean_message,
+                 "evidence": list(evidence), "kind": "result" if is_result else "progress"}
+        if outcome:
+            entry["outcome"] = outcome
+        record.setdefault("progress", []).append(entry)
+        record["latest_brief"] = clean_message
+        record["status_line"] = clean_summary
+        record["status_line_updated_at"] = at
+        record["status_line_updated_by"] = clean_actor[:100]
+        if is_result:
+            record["final_result"] = entry
+
+        advanced = False
+        delivery_notice = None
+        if advance and wf:
+            if wf.get("stage") == "delivery":
+                delivery_notice = "已到交付阶段，等待用户手动交付（禁止自动 close）。"
+            else:
+                workflow.advance(record, actor_role=target_role, actor=clean_actor, note=clean_summary, evidence=evidence)
+                advanced = True
+
+        lock_released = False
+        if wf and isinstance(wf.get("lock"), dict):
+            lock_released = workflow.release(record, actor_role=target_role, actor=clean_actor, session_id=session)
+        lease_released = _release_record_lease(record, session, at=at)
+
+        _persist_workflow_reports(record)
+        record["updated_at"] = at
+        db["revision"] = int(db.get("revision", 0)) + 1
+        atomic_write(db)
+        event("stage_done", record, db["revision"])
+        return {
+            "revision": int(record.get("revision", 0)),
+            "store_revision": int(db.get("revision", 0)),
+            "role": target_role,
+            "advanced": advanced,
+            "lock_released": lock_released or advanced,
+            "lease_released": lease_released or advanced,
+            "handled_followup_ids": handled_fu,
+            "delivery_notice": delivery_notice,
+            "record": record,
+        }
+
+    return with_lock(update)
 
 
 WORKFLOW_REPORT_FILES = {"audit_report": "audit-report.md", "dev_response": "dev-response.md"}
@@ -2562,11 +3261,7 @@ def _workflow_write(record_id: str, action: str, expected_revision: int | None, 
             raise ValueError("invalid_expected_revision")
         if expected != current:
             raise workflow.WorkflowError("revision_conflict", f"revision 冲突：期望 {expected}，当前 {current}")
-        operation(record)
-        _persist_workflow_reports(record)
-        db["revision"] = int(db.get("revision", 0)) + 1
-        atomic_write(db)
-        event("workflow_" + action, record, db["revision"])
+        op_result = operation(record)
         current = record.get("workflow") if isinstance(record.get("workflow"), dict) else None
         template = None
         if current:
@@ -2574,17 +3269,31 @@ def _workflow_write(record_id: str, action: str, expected_revision: int | None, 
                 template = workflow.get_template(current.get("template_id"))
             except workflow.WorkflowError:
                 template = None
+        if op_result is False:
+            return {"revision": int(record.get("revision", 0)), "store_revision": int(db.get("revision", 0)),
+                    "record": record, "workflow": current, "template": template, "already_unlocked": True}
+        _persist_workflow_reports(record)
+        db["revision"] = int(db.get("revision", 0)) + 1
+        atomic_write(db)
+        event("workflow_" + action, record, db["revision"])
         return {"revision": int(record.get("revision", 0)), "store_revision": int(db.get("revision", 0)),
                 "record": record, "workflow": current, "template": template}
     return with_lock(update)
 
 
 def workflow_start(record_id: str, *, template_id: str | None = None, stage: str | None = None,
+                   audit_mode: str | None = None,
                    actor_role: str, actor: str, note: str = "", evidence: list[str] | None = None,
                    expected_revision: int | None = None) -> dict[str, Any]:
     return _workflow_write(record_id, "start", expected_revision, lambda record: workflow.start(
-        record, template_id=template_id, stage=stage, actor_role=actor_role, actor=actor,
-        note=note, evidence=evidence))
+        record, template_id=template_id, stage=stage, audit_mode=audit_mode,
+        actor_role=actor_role, actor=actor, note=note, evidence=evidence))
+
+
+def workflow_set_mode(record_id: str, *, mode: str, actor_role: str = "user", actor: str = "user",
+                      note: str = "", expected_revision: int | None = None) -> dict[str, Any]:
+    return _workflow_write(record_id, "set_mode", expected_revision, lambda record: workflow.set_audit_mode(
+        record, mode=mode, actor_role=actor_role, actor=actor, note=note))
 
 
 def workflow_submit(record_id: str, outputs: dict[str, Any], *, actor_role: str, actor: str,
@@ -2597,8 +3306,13 @@ def workflow_submit(record_id: str, outputs: dict[str, Any], *, actor_role: str,
 def workflow_advance(record_id: str, *, actor_role: str, actor: str, note: str = "",
                      evidence: list[str] | None = None, to: str | None = None,
                      expected_revision: int | None = None) -> dict[str, Any]:
-    return _workflow_write(record_id, "advance", expected_revision, lambda record: workflow.advance(
-        record, actor_role=actor_role, actor=actor, note=note, evidence=evidence, to=to))
+    def _advance(record: dict[str, Any]) -> None:
+        current = record.get("workflow") if isinstance(record.get("workflow"), dict) else {}
+        if current.get("stage") == "acceptance" or to == "delivery":
+            _assert_no_unhandled_followups(record)
+        workflow.advance(record, actor_role=actor_role, actor=actor, note=note, evidence=evidence, to=to)
+
+    return _workflow_write(record_id, "advance", expected_revision, _advance)
 
 
 def workflow_rework(record_id: str, to: str, *, actor_role: str, actor: str, note: str = "",
@@ -2625,8 +3339,11 @@ def workflow_unblock(record_id: str, *, actor_role: str, actor: str, note: str =
 def workflow_close(record_id: str, *, actor_role: str, actor: str, note: str = "",
                    evidence: list[str] | None = None,
                    expected_revision: int | None = None) -> dict[str, Any]:
-    return _workflow_write(record_id, "close", expected_revision, lambda record: workflow.close(
-        record, actor_role=actor_role, actor=actor, note=note, evidence=evidence))
+    def _close(record: dict[str, Any]) -> None:
+        _assert_no_unhandled_followups(record)
+        workflow.close(record, actor_role=actor_role, actor=actor, note=note, evidence=evidence)
+
+    return _workflow_write(record_id, "close", expected_revision, _close)
 
 
 def workflow_claim(record_id: str, *, actor_role: str, actor: str, session_id: str | None = None,
@@ -2649,6 +3366,18 @@ def workflow_release(record_id: str, *, actor_role: str, actor: str, session_id:
         record, actor_role=actor_role, actor=actor, session_id=session_id))
 
 
+def _parse_cli_kv(items: list[str] | None, flag_name: str = "--output") -> dict[str, str]:
+    parsed: dict[str, str] = {}
+    for item in items or []:
+        if "=" not in item:
+            raise ValueError(f"invalid_outputs: {flag_name} 需要 key=value 格式（例如 {flag_name} key=value）")
+        key, _, value = item.partition("=")
+        if not key.strip():
+            raise ValueError(f"invalid_outputs: {flag_name} 的 key 不能为空")
+        parsed[key.strip()] = value
+    return parsed
+
+
 def cmd_workflow(args: argparse.Namespace) -> None:
     command = args.workflow_command
     if command == "templates":
@@ -2657,19 +3386,27 @@ def cmd_workflow(args: argparse.Namespace) -> None:
     if command == "show":
         print(json.dumps(workflow_show(args.id), ensure_ascii=False, indent=2))
         return
-    outputs: dict[str, str] = {}
-    for item in getattr(args, "output", None) or []:
-        if "=" not in item:
-            raise ValueError("invalid_outputs: --output 需要 key=value 格式（例如 --output branch=local/xxx）")
-        key, _, value = item.partition("=")
-        if not key.strip():
-            raise ValueError("invalid_outputs: --output 的 key 不能为空")
-        outputs[key.strip()] = value
+    if command == "set-mode":
+        if not getattr(args, "user_confirmed", False):
+            raise ValueError("user_confirmation_required")
+        result = workflow_set_mode(
+            args.id,
+            mode=args.mode,
+            actor_role="user",
+            actor=args.actor or "user",
+            note=getattr(args, "note", None) or "",
+            expected_revision=args.expected_revision,
+        )
+        print(json.dumps(result, ensure_ascii=False, indent=2))
+        return
+    outputs = _parse_cli_kv(getattr(args, "output", None), "--output")
     evidence = getattr(args, "evidence", None) or []
     common = dict(actor_role=args.actor_role, actor=args.actor, note=getattr(args, "note", None) or "",
                   evidence=evidence, expected_revision=args.expected_revision)
+    host_sid = _detect_host_session_env()[0]
     if command == "start":
-        result = workflow_start(args.id, template_id=args.template, stage=args.stage, **common)
+        result = workflow_start(args.id, template_id=args.template, stage=args.stage,
+                                audit_mode=getattr(args, "audit_mode", None), **common)
     elif command == "submit":
         result = workflow_submit(args.id, outputs, **common)
     elif command == "advance":
@@ -2684,13 +3421,13 @@ def cmd_workflow(args: argparse.Namespace) -> None:
         result = workflow_close(args.id, **common)
     elif command == "claim":
         result = workflow_claim(args.id, actor_role=args.actor_role, actor=args.actor,
-                                session_id=os.environ.get("CODEX_THREAD_ID"), expected_revision=args.expected_revision)
+                                session_id=host_sid, expected_revision=args.expected_revision)
     elif command == "heartbeat":
         result = workflow_heartbeat(args.id, actor_role=args.actor_role, actor=args.actor,
-                                    session_id=os.environ.get("CODEX_THREAD_ID"), expected_revision=args.expected_revision)
+                                    session_id=host_sid, expected_revision=args.expected_revision)
     elif command == "release":
         result = workflow_release(args.id, actor_role=args.actor_role, actor=args.actor,
-                                  session_id=os.environ.get("CODEX_THREAD_ID"), expected_revision=args.expected_revision)
+                                  session_id=host_sid, expected_revision=args.expected_revision)
     else:
         raise ValueError("invalid_workflow_command")
     print(json.dumps(result, ensure_ascii=False, indent=2))
@@ -2698,7 +3435,7 @@ def cmd_workflow(args: argparse.Namespace) -> None:
 
 SCOPE_STATUSES = {"confirmed", "candidate", "not_ours"}
 SCOPE_EVIDENCE_TYPES = {"user_instruction", "requirement", "bug"}
-SCOPE_INPUT_FIELDS = {"id", "name", "status", "in_scope", "out_of_scope", "evidence", "related_ids"}
+SCOPE_INPUT_FIELDS = {"id", "name", "status", "in_scope", "out_of_scope", "evidence", "related_ids", "keywords"}
 
 
 def _scope_nonempty_text(value: Any, *, maximum: int = 1000) -> bool:
@@ -2720,6 +3457,10 @@ def _validate_scope_entry(scope: Any) -> dict[str, Any]:
         values = scope.get(key)
         if not isinstance(values, list) or len(values) > 200 or any(not _scope_nonempty_text(value, maximum=500) for value in values):
             raise ValueError(f"invalid_scope_{key}")
+    if "keywords" in scope and scope["keywords"] is not None:
+        kws = scope["keywords"]
+        if not isinstance(kws, list) or len(kws) > 100 or any(not _scope_nonempty_text(value, maximum=200) for value in kws):
+            raise ValueError("invalid_scope_keywords")
     evidence = scope.get("evidence")
     if not isinstance(evidence, list) or not evidence or len(evidence) > 100:
         raise ValueError("invalid_scope_evidence")
@@ -2735,7 +3476,10 @@ def _validate_scope_entry(scope: Any) -> dict[str, Any]:
             except ValueError as exc: raise ValueError("invalid_scope_evidence_date") from exc
         if not _scope_nonempty_text(item.get("reference"), maximum=2000) or not _scope_nonempty_text(item.get("summary"), maximum=2000):
             raise ValueError("invalid_scope_evidence")
-    return {key: scope[key] for key in ("id", "name", "status", "in_scope", "out_of_scope", "evidence", "related_ids")}
+    out = {key: scope[key] for key in ("id", "name", "status", "in_scope", "out_of_scope", "evidence", "related_ids")}
+    if "keywords" in scope and scope["keywords"] is not None:
+        out["keywords"] = list(scope["keywords"])
+    return out
 
 
 def upsert_scope(scope_input: Any, expected_catalog_revision: int) -> dict[str, Any]:
@@ -3068,6 +3812,9 @@ def cmd_sync_bugs(args: argparse.Namespace) -> None:
                 "verification_state": "我方完成或提交测试不代表 QA 通过、平台验收或工单关闭。",
                 "stale": False,
             }
+            incoming_iter_id = str(item.get("iteration_id") or "").strip()
+            if incoming_iter_id and _find_iteration(db, incoming_iter_id):
+                record["iteration_id"] = incoming_iter_id
             if association_hold:
                 record["archive_reason"] = hold_reason
             elif old and old_association_hold and explicit_reopen:
@@ -3084,7 +3831,10 @@ def cmd_sync_bugs(args: argparse.Namespace) -> None:
                     "current_agent_session_id", "current_agent_name", "last_agent_session_id", "last_agent_name", "last_agent_activity_at", "agent_state", "agent_work_status",
                     "completed_at", "initial_brief", "latest_brief", "progress", "final_result", "phase", "attachments", "revision",
                     "transfer_disposition", "transfer_target", "transfer_requested_at", "transfer_confirmed_at", "transfer_confirmation", "completion_kind",
+                    "workflow", "workflow_template_id", "workflow_stage", "workflow_stage_status", "agent_bindings", "iteration_id",
                 ) if key in old}
+                if record.get("iteration_id"):
+                    gui_fields["iteration_id"] = record["iteration_id"]
                 prior_source = (old.get("platform_status"), old.get("source_updated_at"), old.get("triage"))
                 incoming_source = (record.get("platform_status"), record.get("source_updated_at"), record.get("triage"))
                 if old.get("manual_status") == "completed" and prior_source != incoming_source:
@@ -4527,6 +5277,57 @@ def cmd_dispatch_card(args: argparse.Namespace) -> None:
     print(json.dumps(dispatch_card(args.id), ensure_ascii=False, indent=2))
 
 
+def cmd_launch_bundle(args: argparse.Namespace) -> None:
+    bundle = launch_bundle(args.id, role=getattr(args, "role", None))
+    if getattr(args, "format", "json") == "prompt":
+        print(bundle["prompt_markdown"])
+    else:
+        print(json.dumps(bundle, ensure_ascii=False, indent=2))
+
+
+def cmd_accept(args: argparse.Namespace) -> None:
+    res = agent_accept(
+        args.id,
+        role=getattr(args, "role", None),
+        actor=getattr(args, "actor", None),
+        session_id=getattr(args, "session_id", None),
+        expected_revision=getattr(args, "expected_revision", None),
+        claim_followups_flag=not getattr(args, "no_claim_followups", False),
+    )
+    if getattr(args, "format", "json") == "prompt":
+        print(res["launch_bundle"]["prompt_markdown"])
+    else:
+        print(json.dumps(res, ensure_ascii=False, indent=2))
+
+
+def cmd_stage_done(args: argparse.Namespace) -> None:
+    outputs = _parse_cli_kv(getattr(args, "output", None), "--output")
+    followup_map = _parse_cli_kv(getattr(args, "followup", None), "--followup")
+    handoff_patch = None
+    if getattr(args, "handoff_file", None):
+        raw_h = Path(args.handoff_file).read_text(encoding="utf-8")
+        handoff_patch = json.loads(raw_h)
+    elif getattr(args, "handoff_json", None):
+        handoff_patch = json.loads(args.handoff_json)
+    res = agent_stage_done(
+        args.id,
+        summary=args.summary,
+        message=args.message,
+        role=getattr(args, "role", None),
+        actor=getattr(args, "actor", None),
+        session_id=getattr(args, "session_id", None),
+        outputs=outputs or None,
+        handoff_patch=handoff_patch,
+        followup_results=followup_map or None,
+        default_followup_result=getattr(args, "followup_result", None),
+        evidence=getattr(args, "evidence", None) or [],
+        advance=bool(getattr(args, "advance", False)),
+        outcome=getattr(args, "outcome", None),
+        expected_revision=getattr(args, "expected_revision", None),
+    )
+    print(json.dumps(res, ensure_ascii=False, indent=2))
+
+
 def cmd_bind_agent(args: argparse.Namespace) -> None:
     print(json.dumps(bind_agent(args.id, args.role, args.actor, session_id=args.session_id,
                                 channel=args.channel, expected_revision=args.expected_revision),
@@ -4534,19 +5335,20 @@ def cmd_bind_agent(args: argparse.Namespace) -> None:
 
 
 def cmd_agent(args: argparse.Namespace) -> None:
-    if args.agent_command == "claim": result = agent_claim(args.id, args.expected_revision, agent_name=args.agent_name)
-    elif args.agent_command == "heartbeat": result = agent_heartbeat(args.id, args.expected_revision)
+    sid = getattr(args, "session_id", None)
+    if args.agent_command == "claim": result = agent_claim(args.id, args.expected_revision, session_id=sid, agent_name=args.agent_name)
+    elif args.agent_command == "heartbeat": result = agent_heartbeat(args.id, args.expected_revision, session_id=sid)
     elif args.agent_command == "update":
         detail = Path(args.context_file).read_text(encoding="utf-8") if args.context_file else None
         message = args.message or _brief_from_context(detail or "")
-        result = agent_update(args.id, args.expected_revision, message, agent_name=args.agent_name, status=args.status,
+        result = agent_update(args.id, args.expected_revision, message, session_id=sid, agent_name=args.agent_name, status=args.status,
                               phase=args.phase, context_markdown=detail, evidence=args.evidence)
     elif args.agent_command == "report":
         if not args.context_file and not args.message: raise ValueError("invalid_progress")
         detail = Path(args.context_file).read_text(encoding="utf-8") if args.context_file else None
         message = args.message or _brief_from_context(detail or "")
-        result = agent_report(args.id, args.expected_revision, message, status=args.status, phase=args.phase, context_markdown=detail)
-    else: result = agent_release(args.id, args.expected_revision)
+        result = agent_report(args.id, args.expected_revision, message, session_id=sid, status=args.status, phase=args.phase, context_markdown=detail)
+    else: result = agent_release(args.id, args.expected_revision, session_id=sid)
     print(json.dumps(result, ensure_ascii=False, indent=2))
 
 
@@ -4610,7 +5412,8 @@ def main() -> None:
     rebuild.set_defaults(func=cmd_rebuild_context)
     for action in ("claim", "heartbeat", "report", "release", "update"):
         command = sub.add_parser("agent-" + action)
-        command.add_argument("id"); command.add_argument("--expected-revision", type=int, required=True)
+        command.add_argument("id"); command.add_argument("--expected-revision", type=int, required=(action != "release"))
+        command.add_argument("--session-id", help="caller session ID (8-100 chars) when host env var is unset")
         if action in {"claim", "update"}: command.add_argument("--agent-name")
         if action in {"report", "update"}:
             command.add_argument("--message"); command.add_argument("--context-file"); command.add_argument("--status", choices=sorted(VALID_STATUSES)); command.add_argument("--phase")
@@ -4647,6 +5450,15 @@ def main() -> None:
     workflow_start_cmd = add_workflow_write("start", "start the pipeline template on one record")
     workflow_start_cmd.add_argument("--template", help="template id; defaults by record type (task/work: dev-standard, bug: bug-standard)")
     workflow_start_cmd.add_argument("--stage", help="explicit starting stage for legacy records; defaults from the current status")
+    workflow_start_cmd.add_argument("--audit-mode", choices=sorted(workflow.AUDIT_MODES), help="optional audit_mode (strict or lightweight)")
+    workflow_mode_cmd = workflow_sub.add_parser("set-mode", help="switch workflow audit_mode (user confirmation required)")
+    workflow_mode_cmd.add_argument("id")
+    workflow_mode_cmd.add_argument("--mode", required=True, choices=sorted(workflow.AUDIT_MODES))
+    workflow_mode_cmd.add_argument("--actor", default="user")
+    workflow_mode_cmd.add_argument("--note")
+    workflow_mode_cmd.add_argument("--expected-revision", type=int)
+    workflow_mode_cmd.add_argument("--user-confirmed", action="store_true", help="must be set to confirm user authorization")
+    workflow_mode_cmd.set_defaults(func=cmd_workflow)
     workflow_submit_cmd = add_workflow_write("submit", "record the current stage outputs, note and evidence")
     workflow_submit_cmd.add_argument("--output", action="append", help="key=value output for the current stage; repeat as needed")
     workflow_advance_cmd = add_workflow_write("advance", "advance to the next stage once required outputs are complete")
@@ -4662,6 +5474,37 @@ def main() -> None:
     dispatch_card_cmd = sub.add_parser("dispatch-card", help="read the mandatory pre-dispatch card for one task")
     dispatch_card_cmd.add_argument("id")
     dispatch_card_cmd.set_defaults(func=cmd_dispatch_card)
+    launch_bundle_cmd = sub.add_parser("launch-bundle", help="assemble complete self-contained launch bundle (archive, context, attachments, workflow, commands) for any Agent")
+    launch_bundle_cmd.add_argument("id")
+    launch_bundle_cmd.add_argument("--role", choices=("lead", "dev", "auditor", "pm"), help="target executor role")
+    launch_bundle_cmd.add_argument("--format", choices=("json", "prompt"), default="json")
+    launch_bundle_cmd.set_defaults(func=cmd_launch_bundle)
+    accept_cmd = sub.add_parser("accept", help="atomically claim task + stage lock + pending followups and emit launch-bundle")
+    accept_cmd.add_argument("id")
+    accept_cmd.add_argument("--role", choices=sorted(workflow.ROLES))
+    accept_cmd.add_argument("--actor", help="actor display name")
+    accept_cmd.add_argument("--session-id", help="caller session ID (8-100 chars) when host env var is unset")
+    accept_cmd.add_argument("--expected-revision", type=int)
+    accept_cmd.add_argument("--no-claim-followups", action="store_true")
+    accept_cmd.add_argument("--format", choices=("json", "prompt"), default="json")
+    accept_cmd.set_defaults(func=cmd_accept)
+    stage_done_cmd = sub.add_parser("stage-done", help="atomically finish followups, submit outputs, update handoff, record summary, optionally advance, and release locks")
+    stage_done_cmd.add_argument("id")
+    stage_done_cmd.add_argument("--summary", required=True, help="required <=200-char single-line status")
+    stage_done_cmd.add_argument("--message", required=True, help="turn/stage deliverable summary")
+    stage_done_cmd.add_argument("--role", choices=sorted(workflow.ROLES))
+    stage_done_cmd.add_argument("--actor", help="actor display name")
+    stage_done_cmd.add_argument("--session-id", help="caller session ID (8-100 chars) when host env var is unset")
+    stage_done_cmd.add_argument("--output", action="append", help="key=value output for current stage; repeat as needed")
+    stage_done_cmd.add_argument("--handoff-json", help="JSON object patching handoff fields")
+    stage_done_cmd.add_argument("--handoff-file", help="path to JSON file patching handoff fields")
+    stage_done_cmd.add_argument("--followup", action="append", help="id=result closing a specific followup; repeat as needed")
+    stage_done_cmd.add_argument("--followup-result", help="result text closing all open followups on this record")
+    stage_done_cmd.add_argument("--evidence", action="append", help="evidence reference; repeat as needed")
+    stage_done_cmd.add_argument("--advance", action="store_true", help="advance to next workflow stage (stops before manual delivery close)")
+    stage_done_cmd.add_argument("--outcome", choices=("success", "failure", "partial", "cancelled"), help="optional final task result outcome")
+    stage_done_cmd.add_argument("--expected-revision", type=int)
+    stage_done_cmd.set_defaults(func=cmd_stage_done)
     bind_agent_cmd = sub.add_parser("bind-agent", help="bind a task role to its fixed agent session")
     bind_agent_cmd.add_argument("id")
     bind_agent_cmd.add_argument("--role", required=True, choices=("dev", "auditor", "pm"))
@@ -4891,7 +5734,16 @@ def main() -> None:
         message = str(exc)
         if isinstance(code, str) and code and message != code:
             message = f"{code}: {message}"
-        raise SystemExit(f"dashboardctl: {message}")
+        hints = {
+            "revision_conflict": "提示：记录已被他人推进。请重读 `dashboardctl.py launch-bundle <ID> --format prompt` 获取最新 revision 后重试。",
+            "agent_owner_conflict": "提示：当前任务仍由其他会话在有效租约内持有，不可抢写；请等待释放或联系原持锁 Agent。",
+            "invalid_agent_session": "提示：请通过环境变量（CODEX_THREAD_ID/AGY_CONVERSATION_ID/DSH_SESSION_ID）或 `--session-id <8位以上真实ID>` 提供当前会话标识。",
+            "status_line_required": "提示：结单必须传入 `--summary \"<≤200字单行现状>\"`。",
+            "pending_followups_unhandled": "提示：请先执行 `claim-followups` 并用 `finish-followup` 闭环所有待处理追问后再结单。",
+        }
+        hint = next((text for key, text in hints.items() if key in message), "")
+        suffix = f"\n{hint}" if hint else ""
+        raise SystemExit(f"dashboardctl: {message}{suffix}")
 
 
 if __name__ == "__main__":

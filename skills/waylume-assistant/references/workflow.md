@@ -21,10 +21,13 @@ acceptance      PM 验收                      PM
 delivery        交付关闭                      Lead
 ```
 
-`audit_response` has two substeps:
+### Audit modes (`strict` vs `lightweight`)
 
-1. `audit`: auditor submits an advisory static audit report;
-2. `response`: the original dev responds to every substantive finding.
+- **Defaults**: `task`/`work` default to `strict` (includes Stage 4 `audit_response`); `bug` defaults to `lightweight` (skips Stage 4 directly from `development` to `acceptance`).
+- **User-only mode switching**: Agents MUST NEVER switch `audit_mode` on their own. Only if an obvious mismatch between task difficulty and workflow weight is noticed before development starts may an agent suggest upgrading/downgrading to the user; otherwise follow the default.
+- **`audit_response` (strict mode)** has two substeps:
+  1. `audit`: Auditor submits `audit_report` containing strongly-bound `## 简略版` (user-facing: issue list with `[强制]`/`[参考]` tags, severity, consequence) and `## 正式版` (technical details for Dev). Clear, unambiguous hard defects/scope violations may be marked `[强制]` (mandatory fix); other findings remain `[参考]` (advisory).
+  2. `response`: Dev analyzes and responds to every item (both `[强制]` and `[参考]`) in `dev_response` using the same strongly-bound `## 简略版` + `## 正式版` structure. `[强制]` items MUST be adopted and fixed before advancing to `acceptance`; `[参考]` items may be adopted or declined with explanation.
 
 `requirement` has two substeps:
 
@@ -94,15 +97,17 @@ python3 dashboardctl.py workflow advance <ITEM_ID> --actor-role pm --actor <pm>
 
 Every write action takes an optional `--expected-revision` for CAS. Prefer it when two agents may touch the same item.
 
-## 5. Dispatch card: mandatory pre-dispatch read
+## 5. Launch bundle & Dispatch card: mandatory pre-dispatch read
 
-Before any role is dispatched, read:
+Before dispatching or resuming any role, assemble the full context bundle (which embeds the dispatch card, version-scoped Archive materials, local paths, followups, attachments, scope guardrails, and exact writeback commands):
 
 ```bash
+python3 dashboardctl.py launch-bundle <ITEM_ID> --format prompt
+# or lighter dispatch-only JSON:
 python3 dashboardctl.py dispatch-card <ITEM_ID>
 ```
 
-or `GET /api/items/<ITEM_ID>/dispatch-card`.
+or `GET /api/items/<ITEM_ID>/launch-bundle?format=prompt` / `GET /api/items/<ITEM_ID>/dispatch-card`.
 
 The card is the authoritative answer for:
 
@@ -201,10 +206,9 @@ If the host cannot satisfy one of these, the correct behavior is to block and re
 
 ## 10. Minimal operating loop
 
-1. `task-context` / `workflow show`;
-2. `dispatch-card`;
-3. dispatch `next.role`;
-4. role claims, works, submits outputs;
-5. advance when the card says advance;
-6. repeat until `manual_delivery`;
-7. report status and wait for the user.
+1. Read `launch-bundle <ITEM_ID> --format prompt` (or Lead dispatches `next.role`);
+2. Worker starts with `accept <ITEM_ID> --role <role> --actor "<actor>" --session-id <sid> --format prompt` (claims lease + stage lock + pending followups and injects all materials in one call);
+3. During work, sync milestones with `progress <ITEM_ID> --summary "…" --message "…"`;
+4. End of turn/stage: `stage-done <ITEM_ID> --role <role> --actor "<actor>" --session-id <sid> --summary "…" --message "…" [--output k=v] [--handoff-json '…'] [--followup-result "…"] [--advance]` (atomically closes followups, submits outputs, updates handoff, records summary, optionally advances, and idempotently releases locks);
+5. Repeat stage-by-stage until `manual_delivery`;
+6. Report status and wait for the user.

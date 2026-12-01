@@ -280,6 +280,53 @@ def pending_user_updates(record: dict[str, Any], text_limit: int) -> dict[str, A
     }
 
 
+def archive_context(root: Path, record: dict[str, Any], text_limit: int) -> dict[str, Any]:
+    meta_path = root / "meta.json"
+    sources_path = root / "sources.json"
+    iter_id = record.get("iteration_id")
+    iteration = None
+    if meta_path.is_file():
+        try:
+            meta = json.loads(meta_path.read_text(encoding="utf-8"))
+            iterations = meta.get("iterations") if isinstance(meta.get("iterations"), list) else []
+            if iter_id:
+                iteration = next((it for it in iterations if isinstance(it, dict) and it.get("id") == iter_id), None)
+        except (OSError, json.JSONDecodeError):
+            pass
+    materials: list[dict[str, Any]] = []
+    if sources_path.is_file():
+        try:
+            raw_sources = json.loads(sources_path.read_text(encoding="utf-8"))
+            items = raw_sources.get("sources") if isinstance(raw_sources, dict) else raw_sources
+            if isinstance(items, list):
+                for s in items:
+                    if not isinstance(s, dict) or not s.get("active", True):
+                        continue
+                    sc = s.get("scope") or "iteration"
+                    if sc == "global" or (iter_id and sc == "iteration" and s.get("iteration_id") == iter_id):
+                        managed = s.get("managed_file_id")
+                        local_path = str(root / "sources" / "uploads" / managed) if isinstance(managed, str) and managed else None
+                        materials.append({
+                            "id": s.get("id"),
+                            "scope": sc,
+                            "slot": s.get("slot"),
+                            "name": bounded_text(s.get("name") or s.get("filename"), text_limit),
+                            "url": bounded_text(s.get("url"), text_limit),
+                            "local_path": local_path,
+                            "purpose": bounded_text(s.get("purpose"), text_limit),
+                            "note": bounded_text(s.get("note"), text_limit),
+                        })
+        except (OSError, json.JSONDecodeError):
+            pass
+    return {
+        "iteration_id": iter_id,
+        "iteration": {k: iteration.get(k) for k in ("id", "title", "version_tag", "version_type", "status") if k in iteration} if iteration else None,
+        "material_count": len(materials),
+        "materials": materials[:MAX_LIST_ITEMS],
+        "warning": None if iter_id else "record has no iteration_id; only global archive materials are attached",
+    }
+
+
 def make_package(root: Path, record_id: str, include_context: bool, text_limit: int) -> dict[str, Any]:
     kind, record_path = find_record(root, record_id)
     record = read_record(record_path)
@@ -288,7 +335,7 @@ def make_package(root: Path, record_id: str, include_context: bool, text_limit: 
 
     keys = (
         "id", "type", "title", "status", "status_detail", "platform_status", "our_status",
-        "triage", "phase", "owner", "assignee", "current_agent_name", "last_agent_name",
+        "triage", "phase", "owner", "assignee", "iteration_id", "current_agent_name", "last_agent_name",
         "current_agent_session_id", "last_agent_session_id", "last_agent_activity_at",
         "agent_state", "initial_brief", "latest_brief", "final_result", "next_action",
         "next_step", "blocked_reason", "blocker", "revision", "updated_at", "source",
@@ -305,6 +352,7 @@ def make_package(root: Path, record_id: str, include_context: bool, text_limit: 
     item["notes_preview"] = bounded_list(record.get("notes"), 5, text_limit)
     item["user_updates"] = pending_user_updates(record, text_limit)
     item["scope_context"] = scope_context(root, record, text_limit)
+    item["archive_context"] = archive_context(root, record, text_limit)
     bug_detail = record.get("bug_detail")
     if isinstance(bug_detail, dict):
         item["bug_intake"] = {

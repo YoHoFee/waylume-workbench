@@ -23,15 +23,21 @@ At the start of work, check only the entries in [references/troubleshooting.md](
 
 Before claiming, starting, or resuming any code task, read [parallel Git worktree protocol](references/parallel-git-worktree.md). Main checkout is integration-only; every requirement/BUG uses its own `local/` branch and its own worktree under `~/.codex/worktrees/`. The task context must contain record ID, branch, base, worktree, owner and build owner; if any is missing, stop and ask the Lead to allocate before editing. Do not edit the main checkout, share one branch across worktrees, clean another worktree, or start a concurrent build/device operation. The existing `~/.dsh/WORK_ASSISTANT.md` section 7 branch baseline/naming/push/merge rules remain in force; this protocol only adds workspace isolation.
 
-## Start with the stored item
+## Start with the stored item (Strong Context Injection)
 
-1. Resolve an exact stable ID from the user or dashboard. If known, read the small current-state package first:
+1. Resolve an exact stable ID from the user or dashboard. **First pull the full launch bundle** so version-scoped Archive materials (PRD, Figma, CoDesign passwords/notes, Testcases, Global API docs), task context, attachments, pending user follow-ups, scope boundaries, and workflow gates are injected upfront without relying on chat history:
+
+   ```sh
+   python3 /Users/mr.yao/.codex/work-agent/tools/mcloud/dashboard/dashboardctl.py launch-bundle RECORD-ID --format prompt
+   ```
+
+   For compact JSON-only reads (which now also embed `iteration_id` and `archive_context`), you may also run:
 
    ```sh
    python3 /Users/mr.yao/.codex/skills/mcloud-workflow/scripts/item_context.py RECORD-ID
    ```
 
-   The package omits full history and attachment contents. Read `context.md` only when the current conclusion or cited evidence needs detail; use `--include-context` only when needed. The attachment index says what is registered, not what was opened or visually reviewed. For missing/ambiguous IDs, use documented `dashboardctl.py list` / `show` commands from the [dashboard README](/Users/mr.yao/.codex/work-agent/tools/mcloud/dashboard/README.md); do not infer an ID from a title or create a duplicate item. If a clearly delegated, substantive task truly has no record, create one only through the README's documented `upsert` syntax and record type, preserving any related company work/BUG ID.
+   Do NOT infer an ID from a title or create a duplicate item. If a clearly delegated, substantive task truly has no record, create one only through the [dashboard README](/Users/mr.yao/.codex/work-agent/tools/mcloud/dashboard/README.md) documented `upsert` syntax and record type, preserving any related company work/BUG ID.
 
 2. For a BUG, use the project `.agents/skills/mcloud-bug-triage/SKILL.md` to obtain or refresh issue evidence when the item is new, a reliable repair/reopen cycle needs checking, source data changed, or current evidence is missing or insufficient. Start with the item context package's matched scopes and catalog `revision`; if absent or insufficient, read the local `dashboard/scope-catalog.json` and match BUG `related_ids` to stable scope IDs. Record the top-level `revision`, matched scope `version` and evidence. The catalog's `confirmed`, `candidate`, and `not_ours` statuses have distinct meanings; never promote a candidate or infer responsibility from assignee/code history. Reuse applicable confirmed evidence and reread official requirements only when the boundary is missing, changed, or disputed. If the catalog is absent or unclear, record the gap and stop scope-dependent actions. On resuming a stored phase, reuse traceable issue evidence that remains applicable; do not reread the platform on every resume. Respect current user restrictions: if platform access is currently prohibited, do not access it because of this skill; continue independent authorized work and record the evidence gap. Follow the applicable parts of `/Users/mr.yao/.codex/work-agent/tools/mcloud/bugfix/WORKFLOW.md` for attachment review, task cards, and delivery gates, subject to the confidence-based route linked above. Read each entry/workflow only once per turn; cross-links route to applicable guidance and do not restart the workflow. A dashboard package never replaces issue evidence. Report BUG progress through the documented CLI on the original BUG record; do not create a second BUG/task solely to delegate its repair.
 

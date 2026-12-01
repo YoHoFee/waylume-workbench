@@ -7,7 +7,20 @@ metadata:
 
 # Waylume Assistant
 
-Use the workbench as the shared task router and durable context for the user and their agents. Treat each item as its own workstream: read its current record and context before acting, update that item during meaningful progress, and leave a concise, evidence-based handoff. Do not conflate company-assigned work with user-delegated tasks or BUGs.
+Use the workbench as the shared task router, archive injector, and durable context for the user and their agents. **Never rely on chat history alone.**
+
+## Mandatory 4-Step Protocol (Any Host / Any Agent)
+
+Every time you claim, resume, execute, review, or hand off a workbench item (`<ITEM_ID>`), follow these 4 rules without exception (recommended shortcut: `accept` -> `progress` -> `stage-done`):
+
+1. **Accept & Strong-Inject in One Call**:
+   Run `python3 /Users/mr.yao/.codex/work-agent/tools/mcloud/dashboard/dashboardctl.py accept <ITEM_ID> --actor "<actor>" --session-id <session_uuid> --format prompt` (or read-only `launch-bundle <ITEM_ID> --format prompt`) **before reading code or acting**. This atomically acquires the task lease, stage lock (if active), and pending followups, and injects the exact version Archive materials (plus local paths & access notes), global materials, item `context.md`, `handoff`, attachments, responsibility scopes, and workflow gates. Do NOT guess or search outside the version-scoped materials.
+2. **Respect Boundaries & Parallel Git**:
+   Follow `next.action` / `next.role` and `in_scope`/`out_of_scope` from the bundle. For code work, ensure parallel Git `branch` and `worktree` are allocated before editing.
+3. **Sync Milestones Live**:
+   During work, report meaningful milestones with `progress <ITEM_ID> --summary "…" --message "…"`, keeping the card updated in real time.
+4. **Atomic Stage Handoff (`stage-done`)**:
+   At the end of your turn or stage, run `dashboardctl.py stage-done <ITEM_ID> --actor "<actor>" --session-id <session_uuid> --summary "…" --message "…" [--output k=v] [--handoff-json '…'] [--followup-result "…"] [--advance]` to atomically close followups, submit stage outputs, update `handoff`, record your single-line status, advance when ready, and idempotently release locks. Never close, push, or release on the user's behalf at `delivery`. (Low-level `agent-release` and `workflow release` are also idempotent if called separately.)
 
 ## Create a work assistant
 

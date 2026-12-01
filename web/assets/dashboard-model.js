@@ -259,8 +259,8 @@
     dev_summary: "开发总结", branch: "分支", self_check: "自检", audit_report: "审计报告", dev_response: "开发回应",
     pm_acceptance: "PM 验收", delivery_evidence: "交付证据"
   };
-  const workflowStatusLabels = { done: "已完成", active: "进行中", pending: "待开始", blocked: "已阻塞", rework: "已退回" };
-  const workflowActionLabels = { start: "启动流程", submit: "提交输出", advance: "推进阶段", rework: "退回修改", block: "标记阻塞", unblock: "解除阻塞", close: "关闭流程", reopen: "发起二次修改", release: "迭代发布" };
+  const workflowStatusLabels = { done: "已完成", active: "进行中", pending: "待开始", blocked: "已阻塞", rework: "已退回", skipped: "已跳过" };
+  const workflowActionLabels = { start: "启动流程", submit: "提交输出", advance: "推进阶段", rework: "退回修改", block: "标记阻塞", unblock: "解除阻塞", close: "关闭流程", reopen: "发起二次修改", release: "迭代发布", set_mode: "调整模式" };
 
   function workflowRoleLabel(role) {
     const value = String(role || "").trim();
@@ -375,11 +375,16 @@
     } : null;
     const currentIndex = stageIndex >= 0 ? stageIndex : -1;
     const nextById = new Map(stages.map(stage => [stage.id, stage]));
+    const reopenCount = Number((workflow && workflow.reopen_count) ?? summary.reopen_count ?? 0) || 0;
+    const reopenHistory = Array.isArray(workflow && workflow.reopen_history) ? workflow.reopen_history : Array.isArray(summary.reopen_history) ? summary.reopen_history : [];
+    const auditMode = (workflow && workflow.audit_mode) || (summary.workflow && summary.workflow.audit_mode) || (reopenHistory.length ? reopenHistory[reopenHistory.length - 1].audit_mode : null) || (summary.type === "bug" ? "lightweight" : "strict");
     const steps = stages.map((stage, index) => {
+      const gate = index === currentIndex ? stageGate : gates && gates[stage.id] && typeof gates[stage.id] === "object" ? gates[stage.id] : null;
       let stepStatus = "pending";
       if (currentIndex >= 0) stepStatus = index < currentIndex ? "done" : index > currentIndex ? "pending" : status;
+      if (gate && gate.status === "skipped") stepStatus = "skipped";
+      else if (stage.id === "audit_response" && auditMode === "lightweight" && currentIndex > index && (!gate || gate.status !== "done")) stepStatus = "skipped";
       const current = index === currentIndex;
-      const gate = index === currentIndex ? stageGate : gates && gates[stage.id] && typeof gates[stage.id] === "object" ? gates[stage.id] : null;
       const outputs = gate && gate.outputs && typeof gate.outputs === "object" ? gate.outputs : null;
       const nextStage = stage.next ? nextById.get(stage.next) : null;
       let activeSubstepAssigned = false;
@@ -411,9 +416,6 @@
     });
     const currentStep = currentIndex >= 0 ? steps[currentIndex] : null;
     const history = workflowHistoryEntries(workflow, stages);
-    const reopenCount = Number((workflow && workflow.reopen_count) ?? summary.reopen_count ?? 0) || 0;
-    const reopenHistory = Array.isArray(workflow && workflow.reopen_history) ? workflow.reopen_history : Array.isArray(summary.reopen_history) ? summary.reopen_history : [];
-    const auditMode = (workflow && workflow.audit_mode) || (summary.workflow && summary.workflow.audit_mode) || (reopenHistory.length ? reopenHistory[reopenHistory.length - 1].audit_mode : null) || "full";
     return Object.assign(base, {
       enabled: true,
       stageId,
